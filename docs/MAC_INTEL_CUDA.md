@@ -1,52 +1,76 @@
 # Intel macOS + XNU-NVG CUDA (experimental)
 
-**Status: prerequisite probe only; no supported PolyStrata Intel-macOS CUDA build exists yet.**
+**Status: experimental compiler/link path; full PolyStrata inference is not yet validated.**
 
-PolyStrata's current Mac backend is Apple-Silicon-only and uses Metal. Intel Macs are explicitly unsupported by the existing installer. The NVIDIA CUDA engine is a separate PC backend and currently configures through CMake's CUDA language plus `CUDAToolkit`; its build path assumes the NVIDIA CUDA toolkit/NVCC and platform libraries. Do not treat the existing `./setup.sh` Mac path as an Intel/NVIDIA path.
+The repository's Apple Silicon backend uses Metal. Intel macOS is not supported by the normal Mac installer. This track targets the user's Intel Hackintosh with an RTX 5050 through [TheFormidable/xnu-nvg](https://github.com/TheFormidable/xnu-nvg), not through Apple's Metal stack and not through NVIDIA's Linux driver.
 
-This experimental track is intentionally opt-in and does not change Windows, Linux, or Apple Silicon defaults. It aims to reuse the existing CUDA kernels on Intel macOS with the XNU-NVG-provided NVIDIA driver/runtime interface and Clang CUDA compilation. It is not a Metal port and does not silently fall back to CPU.
+## What XNU-NVG already provides
 
-## What is implemented here
+XNU-NVG has a working CUDA path used by llama.cpp on Intel macOS:
 
-`tools/macos_cuda_probe.sh` checks the prerequisites that must exist before adapting the engine:
+- LLVM 19.1.7 with the NVPTX backend (Apple Clang is not sufficient).
+- NVIDIA CUDA 12.9 headers and `libdevice`, assembled as `vendor-local/cuda-sdk`.
+- XNU-NVG's `libcuda.dylib` Driver API trampoline and optional CUDA Runtime/cuBLAS trampolines.
+- NVIDIA's PTX compiler and fat-binary tooling behind the SDK's `bin/ptxas` and `bin/fatbinary`.
+- A tested Clang CUDA compilation route that emits PTX for `sm_90`, which is JIT-compiled by the driver. This is **not** native sm_120 cubin generation.
 
-- Intel macOS (`x86_64`) and an installed macOS SDK;
-- Clang 19 or newer;
-- a CUDA-compatible include tree supplied by the XNU-NVG integration;
-- `libdevice` bitcode (reported as a warning if absent);
-- the XNU-NVG CUDA Driver API library (`libcuda.dylib`);
-- separate Clang host and sm_120 device compilation of a tiny CUDA kernel.
+The canonical setup/build commands and pinned dependency handling live in XNU-NVG's `tools/cuda-llama.sh` and `tools/cuda-toolkit.sh`. Do not install the Linux CUDA Toolkit or assume that a stock NVIDIA macOS toolkit exists.
 
-Run:
+## Run the prerequisite probe
+
+From the PolyStrata checkout, after the XNU-NVG CUDA dependencies and dylibs have been built:
 
 ```sh
-chmod +x tools/macos_cuda_probe.sh
-XNU_NVG_CUDA_ROOT=/path/to/xnu-nvg/cuda-root \
-XNU_NVG_CUDA_DRIVER=/path/to/libcuda.dylib \
-CLANGXX=/path/to/clang++ \
-  ./tools/macos_cuda_probe.sh
+xcode-select --install
+cd ~/xnu-nvg
+tools/cuda-llama.sh deps
+tools/cuda-llama.sh build
+cd /path/to/PolyStrata
+bash tools/macos_cuda_probe.sh
 ```
 
-`XNU_NVG_CUDA_ROOT` must contain `include/cuda_runtime.h` and the CUDA headers/bitcode that Clang expects. The exact layout must be supplied by the XNU-NVG runtime packaging; this repository does not invent or vendor proprietary NVIDIA headers or libraries.
+The probe defaults to the paths used by XNU-NVG:
 
-A successful probe only proves the minimal host/device compile prerequisites. It does **not** prove that the complete PolyStrata CUDA engine can compile, link, load PTX/cubin, allocate VRAM, launch kernels, synchronize, or run inference on XNU. Those are separate gates.
+- `~/xnu-nvg/vendor-local/cuda-sdk`
+- `~/xnu-nvg/vendor-local/cuda-build/LLVM-19.1.7-macOS-X64/bin/clang++`
+- `~/xnu-nvg/build/libcuda.dylib`
 
-## Required implementation gates
+Override them when the checkout or build directories differ:
 
-1. **Driver ABI:** establish the exact exported Driver API symbols and calling conventions from XNU-NVG. Confirm context creation, module loading, memory allocation/copy, streams/events and error reporting.
-2. **Runtime layer:** provide a compatible CUDA Runtime surface (or link the existing CUDA runtime if legally and technically available). Do not fake CUDA Runtime APIs with stubs.
-3. **Compiler:** validate Clang's generated device code and module format against the XNU-NVG loader. The existing CUDA source tree uses NVCC-specific intrinsics, inline assembly, templates and architecture gates; a tiny-kernel pass is not sufficient.
-4. **CMake:** add a distinct opt-in compiler/toolchain path without changing the current NVCC CUDA path. Build each target in dependency order and keep unsupported targets disabled explicitly.
-5. **Correctness:** test allocation, H2D/D2H, kernel launch, synchronization, error propagation, then quant/dequant and representative inference kernels against CPU references.
-6. **Inference:** validate GGUF loading, VRAM budgeting for an 8 GB RTX 5050, expert streaming, KV cache and sustained generation. Do not advertise CUDA support until these pass on the target Mac.
+```sh
+XNU_NVG_ROOT=/path/to/xnu-nvg \
+XNU_NVG_CUDA_ROOT=/path/to/cuda-sdk \
+XNU_NVG_BUILD_ROOT=/path/to/xnu-nvg/build \
+CLANGXX=/path/to/clang++ \
+  bash tools/macos_cuda_probe.sh
+```
 
-## Why this is not a one-line CMake switch
+The default run compiles and links a small CUDA translation unit without using the GPU. To additionally execute a real allocation, kernel launch, synchronization, device-to-host copy and result check, run this explicitly during an approved GPU test window:
 
-The existing CUDA CMake path calls `enable_language(CUDA)`, discovers `CUDAToolkit`, links `CUDA::cudart` and `CUDA::cublas`, and compiles CUDA-specific targets. Replacing NVCC with Clang alone does not supply the runtime, cuBLAS, driver ABI, device libraries or all NVCC language extensions. The XNU-NVG work must expose and validate those interfaces first.
+```sh
+XNU_NVG_RUN_GPU_TEST=1 bash tools/macos_cuda_probe.sh
+```
 
-## Safety and scope
+The real-device check can contend with other GPU work; it is deliberately opt-in.
 
-- No edits are made to the upstream Strata core or the existing CUDA/HIP/SYCL/Metal engines.
-- No changes are made to default setup behavior.
-- No claim of a successful build or GPU execution is made by this probe.
-- If any prerequisite is missing, the probe exits non-zero and reports the missing layer.
+## What this probe proves (and does not prove)
+
+A passing compile/link probe establishes that Clang can compile host and PTX device code using the XNU-NVG SDK and link against its CUDA Runtime trampoline. The opt-in GPU round-trip additionally checks a basic runtime operation sequence.
+
+It does **not** establish that PolyStrata's CUDA engine builds or runs. In particular, PolyStrata's current CUDA CMake path expects NVCC/CUDAToolkit, cuBLAS/cuBLASLt targets, and many CUDA translation units. The existing llama.cpp Clang adaptation is not automatically compatible with those sources.
+
+## Remaining engineering gates
+
+1. **CMake/compiler integration:** add a separate opt-in Clang CUDA toolchain for macOS without changing NVCC builds on Windows/Linux. CMake's CUDA compiler identification, toolkit discovery and imported library targets must be validated against the XNU-NVG SDK.
+2. **Source compatibility:** audit NVCC-only flags, inline PTX, extended lambdas, device intrinsics, architecture conditionals and the CUDA 13+/Blackwell-specific kernels. The current proven XNU-NVG path emits PTX for `sm_90`; it must not be represented as a native sm_120 build.
+3. **Runtime coverage:** validate Driver API and Runtime behavior used by PolyStrata, including streams/events, async copies, pinned memory, graph capture/replay, device properties, atomics and error propagation.
+4. **BLAS:** provide and validate the cuBLAS/cuBLASLt symbols and semantics required by the selected PolyStrata targets. Do not silently replace missing BLAS calls with stubs.
+5. **Kernel correctness:** compare quant/dequant, attention, MoE and representative prefill/decode kernels against CPU references on the RTX 5050.
+6. **Inference and memory:** validate GGUF loading, 8 GB VRAM budgeting, expert streaming, KV cache, sustained generation and correctness under memory pressure.
+
+## Scope and safety
+
+- This is opt-in and does not change Windows, Linux or Apple Silicon defaults.
+- No CUDA API stubs are used to claim support.
+- No full-engine build or inference success is claimed until it has been run on the target Mac.
+- Keep proprietary NVIDIA headers/libraries in the XNU-NVG local toolchain; do not vendor them into PolyStrata.

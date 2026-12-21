@@ -52,6 +52,12 @@ if [[ ! -r "$cuda_root/lib/libcudart.dylib" ]]; then
   note FAIL "CUDA Runtime trampoline missing: $cuda_root/lib/libcudart.dylib. Build native/cuda/build_cuda_dylib.sh after tools/cuda-toolkit.sh."
   exit 2
 fi
+for tool in ptxas fatbinary; do
+  if [[ ! -x "$cuda_root/bin/$tool" ]]; then
+    note FAIL "CUDA tool $cuda_root/bin/$tool missing. Build the XNU-NVG CUDA SDK and dylib wrappers first."
+    exit 2
+  fi
+done
 if ! have xcrun; then
   note FAIL "xcrun not found; install Xcode Command Line Tools with xcode-select --install."
   exit 2

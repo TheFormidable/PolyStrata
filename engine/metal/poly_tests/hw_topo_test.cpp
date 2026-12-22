@@ -40,7 +40,7 @@ void test_live_iokit_probe() {
                 int(t.is_apple10), int(t.has_sme));
     CHECK(t.gpu_cores > 0);
     CHECK(t.host_ram_bytes > 0);
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !defined(__x86_64__)   // an Intel Mac has no Apple GPU in IOKit
     const char* ov = std::getenv("STRATA_METAL_TEST_GPU_CORES");
     if (!ov || !*ov) {
         CHECK(t.from_iokit);

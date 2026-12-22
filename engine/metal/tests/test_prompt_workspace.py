@@ -13,8 +13,10 @@ allocator pools and must not be used as evidence of end-to-end memory reclamatio
 
 import argparse
 import pathlib
+import platform
 import re
 import subprocess
+import sys
 import tempfile
 
 
@@ -31,6 +33,11 @@ def main():
     parser.add_argument("--source-ref", help="source revision for a negative control")
     parser.add_argument("--drain-allocation-pools", action="store_true")
     args = parser.parse_args()
+    # prompt.metal needs Metal 4's MetalPerformancePrimitives (macOS 26): an Intel Mac on an older macOS has none
+    mac = platform.mac_ver()[0]
+    if platform.machine() == "x86_64" and mac and int(mac.split(".")[0]) < 26:
+        print("skipped: needs macOS 26 (MetalPerformancePrimitives)")
+        sys.exit(77)
     root = pathlib.Path(__file__).resolve().parents[2]
 
     def read(path):

@@ -103,6 +103,20 @@ cd engine/build-metal && ./strata-poly --model tiny-lfm.gguf --tokens 1,2,3,4,5 
   --prompt-batch 32 --threads 2 --no-draft
 ```
 
+## Checked without the Mac (2026-12-22, Linux x86_64, AVX2)
+
+- The two `poly_cpu_x4_test` failures are **not Mac-specific**: they reproduce on Linux with g++ and clang++. The
+  8-row IQ kernel (on by default for `iq2_xs` and `iq3_s`) rounds differently from the one-row kernel: 712 and 774 of
+  2048 floats differ in bits. With `STRATA_POLY_CPU_IQ8=0` all types match. `poly_cpu_iq8_test` measured the difference
+  near 1e-7. The default is left unchanged.
+- Changed, not yet run on the Mac: `poly_hw_topo_test` no longer expects an Apple GPU on x86_64;
+  `prompt_workspace_growth` is skipped on x86_64 before macOS 26.
+- Reading the code, unconfirmed: the `strata` engine compiles `prompt.metal` unless `STRATA_METAL_PROMPT_GEMM=0`, so on
+  macOS 15 it likely needs that setting.
+
+Next on the Mac, to name the stuck shader: run the `tiny-lfm.gguf` command above with
+`STRATA_METAL_TRACE_COMPILE=1`. The last `begin` line without a `done` is the one.
+
 ## Scope and safety
 
 - This is opt-in and does not change Windows, Linux or Apple Silicon defaults.

@@ -75,6 +75,34 @@ downloads the x86_64 Python there, and `STRATA_INTEL_MAC=1 ./setup.sh` passes th
 RTX 5050 behind XNU-NVG's Metal (NVGMetal); no other Intel GPU was tried. Setup still sizes models by system RAM, as on
 unified memory, so pick `--model` and `--context` for the card's 8 GB yourself.
 
+## State on 2026-12-21 (paused)
+
+Measured on a Ryzen 5 5500 + RTX 5050 Hackintosh, macOS 15.8.3 (24H241), XNU-NVG's Metal.
+
+- **Builds:** all of `engine/metal` on x86_64 (`strata`, `strata-poly`, `strata-q36`, tests).
+- **CPU tests** (`ctest -LE gpu`, with `-DSTRATA_BUILD_TESTS=ON`): 35 of 39 pass. Some of these still open the Metal device.
+  - `poly_cpu_x4_test` (twice): batched IQ2_XS / IQ3_S expert rows differ in bits from one row at a time.
+    `poly_cpu_iq8_test` passes, with a relative difference near 1e-7.
+  - `poly_hw_topo_test`: expects an Apple GPU in IOKit.
+  - `prompt_workspace_growth`: run by hand with `SDKROOT` set, `prompt.metal` does not compile
+    (`MetalPerformancePrimitives.h` is missing).
+- **GPU:** `runtime_hello` passes.
+- **No inference has run.** `strata-poly` on `tiny-lfm.gguf` printed no tokens in 900 s. A CPU sample showed it inside
+  NVGMetal's `nvg_s3_compile_info` (the shader compile); which shader was not identified. `expert_parity` also timed out
+  (300 s); the other parity tests were not run.
+- **Missing:** find that shader and fix its compile in XNU-NVG; then tiny-model inference and parity. CUDA is untouched
+  (see the gates above).
+
+Resume (cmake 3.31 is the one XNU-NVG's CUDA build downloaded; metal-cpp_26 goes in `engine/third_party/metal-cpp`):
+
+```sh
+CM=$HOME/xnu-nvg/vendor-local/cuda-build/cmake-3.31.8-macos-universal/CMake.app/Contents/bin
+$CM/cmake -S engine/metal -B engine/build-metal -DCMAKE_BUILD_TYPE=Release -DSTRATA_METAL_POLY=ON \
+  -DSTRATA_BUILD_TESTS=ON -DMETAL_CPP_DIR=$PWD/engine/third_party/metal-cpp && make -C engine/build-metal -j10
+cd engine/build-metal && ./strata-poly --model tiny-lfm.gguf --tokens 1,2,3,4,5 --max-new 8 --max-context 128 \
+  --prompt-batch 32 --threads 2 --no-draft
+```
+
 ## Scope and safety
 
 - This is opt-in and does not change Windows, Linux or Apple Silicon defaults.

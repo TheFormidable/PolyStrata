@@ -1,6 +1,6 @@
 # Intel macOS + XNU-NVG CUDA (experimental)
 
-**Status: experimental. `strata-poly` builds with CUDA and runs a tiny synthetic model (below); no real model is validated.**
+**Status: experimental. `strata-poly` builds with CUDA and runs one real model, Qwen3.5-9B Q4_K_M (below).**
 
 The repository's Apple Silicon backend uses Metal. Intel macOS is not supported by the normal Mac installer. This track targets the user's Intel Hackintosh with an RTX 5050 through [TheFormidable/xnu-nvg](https://github.com/TheFormidable/xnu-nvg), not through Apple's Metal stack and not through NVIDIA's Linux driver.
 
@@ -93,6 +93,20 @@ Run on the RTX 5050 (driver 620.85.02), tiny synthetic GGUFs from the Metal buil
 `deepseek4`, `qwen4exp` and `inkling2` generate. `tiny-q36` / `-q4` are refused while loading (the GGUF lacks
 `qwen35moe.attention.layer_norm_rms_epsilon`). The tokens were **not compared with a CPU reference**, the CTest suite
 was not built for CUDA, and no real model was run.
+
+## First real model (2026-12-22)
+
+Qwen3.5-9B Q4_K_M (Unsloth, 5.7 GB, `general.architecture` `qwen35`, dense: no experts) on the RTX 5050, temperature 0,
+`--max-context 512`, `--no-draft`, no Xid:
+
+- The first 16 tokens of one prompt match llama.cpp on the CPU.
+- 48 tokens of another prompt match llama.cpp on the GPU (UVM). The CPU run leaves them part way (`.` against `;`).
+- Decode 50 t/s (48 tokens, `--lookup 0`); llama.cpp on the GPU did 54 t/s on the same prompt. The engine does not
+  print how many layers it put on the card.
+
+```sh
+tools/macos_cuda_ask.sh "your question"            # one question, no chat memory; MAX_NEW=256
+```
 
 ## Metal engine on Intel (no CUDA)
 

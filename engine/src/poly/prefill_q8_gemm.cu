@@ -23,7 +23,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-#if defined(CUDART_VERSION) && CUDART_VERSION >= 12000
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12000 && !defined(STRATA_CUDA_NO_TMA)   // (Intel Mac: clang 19 stops at PTX 8.5, TMA to shared needs 8.6)
 #include <cuda.h>
 #define STRATA_PREFILL_Q8_HAVE_TMA_HDR 1
 #endif

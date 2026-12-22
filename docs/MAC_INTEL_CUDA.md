@@ -1,6 +1,6 @@
 # Intel macOS + XNU-NVG CUDA (experimental)
 
-**Status: experimental compiler/link path; full PolyStrata inference is not yet validated.**
+**Status: experimental. `strata-poly` builds with CUDA and runs a tiny synthetic model (below); no real model is validated.**
 
 The repository's Apple Silicon backend uses Metal. Intel macOS is not supported by the normal Mac installer. This track targets the user's Intel Hackintosh with an RTX 5050 through [TheFormidable/xnu-nvg](https://github.com/TheFormidable/xnu-nvg), not through Apple's Metal stack and not through NVIDIA's Linux driver.
 
@@ -67,6 +67,32 @@ It does **not** establish that PolyStrata's CUDA engine builds or runs. In parti
 4. **BLAS:** provide and validate the cuBLAS/cuBLASLt symbols and semantics required by the selected PolyStrata targets. Do not silently replace missing BLAS calls with stubs.
 5. **Kernel correctness:** compare quant/dequant, attention, MoE and representative prefill/decode kernels against CPU references on the RTX 5050.
 6. **Inference and memory:** validate GGUF loading, 8 GB VRAM budgeting, expert streaming, KV cache, sustained generation and correctness under memory pressure.
+
+## Building `strata-poly` with CUDA (2026-12-22)
+
+One command, after XNU-NVG's `tools/cuda-llama.sh deps` and `build`:
+
+```sh
+tools/macos_cuda_build.sh          # engine/build-cuda/strata-poly
+```
+
+It configures `engine/` with LLVM 19.1.7 (through `tools/macos_cuda_clang.sh`), the CUDA 12.9 SDK, `sm_90` PTX
+(JIT-compiled by the driver; not a native sm_120 build) and `-DSTRATA_POLY_MINIMAL_UPSTREAM=ON`. Windows, Linux and
+Apple Silicon are untouched. Source differences for this build:
+
+- `tools/macos_cuda_compat.h` (force-included): `alignas(N)` in its GNU spelling after `__shared__`, and `__ldcs`,
+  `__ldcg`, `__stcs` (cache hints the SDK declares only for nvcc) as plain loads and stores.
+- `engine/src/poly/prefill_q8_gemm.cu`: `STRATA_CUDA_NO_TMA` leaves out the TMA kernel (it needs PTX 8.6, clang 19
+  writes 8.5); the prompt takes the non-TMA path.
+
+`strata` (the Qwen3.8 engine) does not build yet: `engine/src/core/pinned.cu` includes `linux/mman.h`, and nothing
+past that file was tried.
+
+Run on the RTX 5050 (driver 620.85.02), tiny synthetic GGUFs from the Metal build's fixtures, 8 tokens each, no Xid:
+`tiny-lfm` (same tokens with `--prompt-batch` 32 and 1: `145,116,151,3,239,146,199,234`), `qwen35moe`, `gemma4`,
+`deepseek4`, `qwen4exp` and `inkling2` generate. `tiny-q36` / `-q4` are refused while loading (the GGUF lacks
+`qwen35moe.attention.layer_norm_rms_epsilon`). The tokens were **not compared with a CPU reference**, the CTest suite
+was not built for CUDA, and no real model was run.
 
 ## Metal engine on Intel (no CUDA)
 

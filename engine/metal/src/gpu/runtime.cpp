@@ -2185,11 +2185,22 @@ MTL::ComputePipelineState* pipeline(const char* source_name, const char* source,
     if (auto it = r.pipes.find(key); it != r.pipes.end()) return it->second;
     MTL::Library*& lib = r.libs[lib_key];
     NS::Error* e = nullptr;
+    // STRATA_METAL_TRACE_COMPILE=1: name every library and pipeline before and after its compile, to find a stuck one
+    static const bool trace = std::getenv("STRATA_METAL_TRACE_COMPILE") != nullptr;
     if (!lib) {
+        if (trace) std::fprintf(stderr, "mtl: compile library begin: %s\n", lib_key.c_str());
+        // STRATA_METAL_MSL_DUMP=<dir>: the text of every library, to compile it on its own
+        if (const char* dir = std::getenv("STRATA_METAL_MSL_DUMP")) {
+            if (std::FILE* fp = std::fopen((std::string(dir) + "/" + lib_key + ".metal").c_str(), "wb")) {
+                std::fputs(source, fp);
+                std::fclose(fp);
+            }
+        }
         MTL::CompileOptions* co = MTL::CompileOptions::alloc()->init();
         co->setMathMode(fast_math ? MTL::MathModeFast : MTL::MathModeSafe);
         lib = r.dev->newLibrary(NS::String::string(source, NS::UTF8StringEncoding), co, &e);
         co->release();
+        if (trace) std::fprintf(stderr, "mtl: compile library %s: %s\n", lib ? "done" : "failed", lib_key.c_str());
         if (!lib) {
             err = std::string("MSL compile of ") + lib_key + ": " + (e ? e->localizedDescription()->utf8String() : "?");
             return nullptr;
@@ -2198,6 +2209,7 @@ MTL::ComputePipelineState* pipeline(const char* source_name, const char* source,
     MTL::Function* f = lib->newFunction(NS::String::string(function, NS::UTF8StringEncoding));
     if (!f) { err = std::string("no MSL function ") + function; return nullptr; }
     MTL::ComputePipelineState* p = nullptr;
+    if (trace) std::fprintf(stderr, "mtl: pipeline begin: %s\n", key.c_str());
     if (icb_enabled()) {
         MTL::ComputePipelineDescriptor* desc = MTL::ComputePipelineDescriptor::alloc()->init();
         desc->setComputeFunction(f);
@@ -2208,6 +2220,8 @@ MTL::ComputePipelineState* pipeline(const char* source_name, const char* source,
         p = r.dev->newComputePipelineState(f, &e);
     }
     f->release();
+    if (trace) std::fprintf(stderr, "mtl: pipeline %s: %s %s\n", p ? "done" : "failed", key.c_str(),
+                            !p && e ? e->localizedDescription()->utf8String() : "");
     if (!p) { err = std::string("pipeline ") + function + ": " + (e ? e->localizedDescription()->utf8String() : "?"); return nullptr; }
     r.pipes[key] = p;
     const uint32_t pid = static_cast<uint32_t>(r.prof.pipe_metas.size());

@@ -75,23 +75,35 @@ downloads the x86_64 Python there, and `STRATA_INTEL_MAC=1 ./setup.sh` passes th
 RTX 5050 behind XNU-NVG's Metal (NVGMetal); no other Intel GPU was tried. Setup still sizes models by system RAM, as on
 unified memory, so pick `--model` and `--context` for the card's 8 GB yourself.
 
-## State on 2026-12-21 (paused)
+## State on 2026-12-22 (measured on the Mac)
 
-Measured on a Ryzen 5 5500 + RTX 5050 Hackintosh, macOS 15.8.3 (24H241), XNU-NVG's Metal.
+Ryzen 5 5500 + RTX 5050 Hackintosh, macOS 15.8.3 (24H241), NVGMetal (installed bundle 0.3-3).
 
-- **Builds:** all of `engine/metal` on x86_64 (`strata`, `strata-poly`, `strata-q36`, tests).
-- **CPU tests** (`ctest -LE gpu`, with `-DSTRATA_BUILD_TESTS=ON`): 35 of 39 pass. Some of these still open the Metal device.
-  - `poly_cpu_x4_test` (twice): batched IQ2_XS / IQ3_S expert rows differ in bits from one row at a time.
-    `poly_cpu_iq8_test` passes, with a relative difference near 1e-7.
-  - `poly_hw_topo_test`: expects an Apple GPU in IOKit.
-  - `prompt_workspace_growth`: run by hand with `SDKROOT` set, `prompt.metal` does not compile
-    (`MetalPerformancePrimitives.h` is missing).
-- **GPU:** `runtime_hello` passes.
-- **No inference has run.** `strata-poly` on `tiny-lfm.gguf` printed no tokens in 900 s. A CPU sample showed it inside
-  NVGMetal's `nvg_s3_compile_info` (the shader compile); which shader was not identified. `expert_parity` also timed out
-  (300 s); the other parity tests were not run.
-- **Missing:** find that shader and fix its compile in XNU-NVG; then tiny-model inference and parity. CUDA is untouched
-  (see the gates above).
+- **Builds:** all of `engine/metal` on x86_64. `poly_hw_topo_test` passes now; `prompt_workspace_growth` is skipped.
+- **GPU tests run** (`STRATA_METAL_PROMPT_GEMM=0 STRATA_METAL_MM_BACKEND=scalar`): 5 of 9 pass (`runtime_hello`,
+  `gr_parity`, `poly_basic_parity`, two tiny fixtures). The other parity tests were not run.
+  - `gemv_parity` **fails with wrong numbers** (rel L2 about 0.45; a window differs from one token at a time).
+  - `q36_metal_parity`, `q36_metal_protocol`, `poly_tiny_qwen35moe_protocol`: time out.
+- **No inference has produced a token.** `strata` (Qwen3.8) was not run.
+- **`strata-poly` hang, cause:** the first matrix pipeline, `poly_mm_m3_q4_K_64_64_32_4` (`mm_m3.metal`), never
+  returns from NVGMetal's compiler (`nvg_s3_compile_info`). `STRATA_METAL_MM_BACKEND=scalar` avoids it.
+- **Then, still without tokens:** these pipelines are refused by NVGMetal, one by one and slowly:
+  - `poly_mul_q4_0`, `q4_1`, `q5_*`, `q8_0` (`quantized.metal`): `nvg_s3_compute_pipeline -3`, NVuc section kind
+    `0x1204` not handled (`xnu-nvg/native/inproc/nvg_s3_pipeline.c`).
+  - `poly_flash_256_mma_0`: `nvg_s3_compile 4 (-3)`.
+- `poly_flash` and `poly_mm` libraries do not compile (Metal 4; expected on macOS 15).
+
+These are NVGMetal compiler faults, to be fixed in xnu-nvg. To reproduce one kernel alone:
+
+```sh
+STRATA_METAL_MSL_DUMP=/tmp/msl ./strata-poly ...          # writes the MSL of each library
+clang++ -fobjc-arc engine/metal/probe/pso_compile.mm -framework Metal -framework Foundation -o pso_compile
+./pso_compile /tmp/msl/poly_quantized.metal poly_mul_q4_0          # refused in seconds (0x1204)
+./pso_compile /tmp/msl/poly_flash_mma.metal poly_flash_256_mma_0   # nvg_s3_compile 4
+./pso_compile /tmp/msl/poly_mm_m3.metal poly_mm_m3_q4_K_64_64_32_4 # hangs
+```
+
+`STRATA_METAL_TRACE_COMPILE=1` names each library and pipeline, in both runtimes.
 
 Resume (cmake 3.31 is the one XNU-NVG's CUDA build downloaded; metal-cpp_26 goes in `engine/third_party/metal-cpp`):
 
@@ -113,9 +125,6 @@ cd engine/build-metal && ./strata-poly --model tiny-lfm.gguf --tokens 1,2,3,4,5 
   `prompt_workspace_growth` is skipped on x86_64 before macOS 26.
 - Reading the code, unconfirmed: the `strata` engine compiles `prompt.metal` unless `STRATA_METAL_PROMPT_GEMM=0`, so on
   macOS 15 it likely needs that setting.
-
-Next on the Mac, to name the stuck shader: run the `tiny-lfm.gguf` command above with
-`STRATA_METAL_TRACE_COMPILE=1`. The last `begin` line without a `done` is the one.
 
 ## Scope and safety
 

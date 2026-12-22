@@ -116,6 +116,12 @@ rooflab `stats ab`). 700-token runs under NVML: both at 100 % / 98 % GPU and the
 88 % (PolyStrata) against 94 % (llama.cpp). `--no-graphs` changes under 1 %. So the gap is inside PolyStrata's
 decode kernels (memory bandwidth reached), not the machine or launch overhead. Not yet profiled per kernel.
 
+## Web panel
+
+`tools/macos_cuda_gui.sh` serves `terminal/serve` (monitor only, no chat; OpenAI API on the same port) on
+`http://127.0.0.1:8080` with the CUDA `strata-poly` and Qwen3.5-9B, holding the GPU lock while it runs. Checked with
+the mock engine and the engine command line only; **not yet run with the real engine**.
+
 ## CUDA tests (state on 2026-12-22)
 
 466 tests. Without a card (`CUDA_VISIBLE_DEVICES=-1`) 70 % pass; the 138 failures and the skips are the 248 to run on

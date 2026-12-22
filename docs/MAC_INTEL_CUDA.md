@@ -116,6 +116,21 @@ rooflab `stats ab`). 700-token runs under NVML: both at 100 % / 98 % GPU and the
 88 % (PolyStrata) against 94 % (llama.cpp). `--no-graphs` changes under 1 %. So the gap is inside PolyStrata's
 decode kernels (memory bandwidth reached), not the machine or launch overhead. Not yet profiled per kernel.
 
+## CUDA tests (state on 2026-12-22)
+
+466 tests. Without a card (`CUDA_VISIBLE_DEVICES=-1`) 70 % pass; the 138 failures and the skips are the 248 to run on
+the card. Current code: 60 of 248 run (50 pass, 8 skip, 2 fail), no Xid. The previous build reached 76, with these
+5 failures, causes not yet known: `gemm_w16_parity`, `prefill_fused_iq_test_q2n` (both also fail on the current
+build), `native_dense_parity`, `native_dense_types_parity`, `poly_bell_test`. `poly_dmtp_test` and `poly_fattn_test`
+do not link (`q4_seg_attend_generic`), and `split_convert_parallel_test` is Linux-only source.
+
+```sh
+STRATA_BUILD_TESTS=ON tools/macos_cuda_build.sh all
+cd engine/build-cuda   # ctest: ~/xnu-nvg/vendor-local/cuda-build/cmake-*/CMake.app/Contents/bin/ctest
+# take ~/xnu-nvg-work/.gpu-lock first
+ctest -R '^(gemm_w16_parity|prefill_fused_iq_test_q2n|native_dense_parity|native_dense_types_parity|poly_bell_test)$' -V
+```
+
 ## Metal engine on Intel (no CUDA)
 
 `engine/metal` builds on x86_64 (x86 CPU kernels; AVX-512 files are built but picked only where the CPU has it). `setup.sh`

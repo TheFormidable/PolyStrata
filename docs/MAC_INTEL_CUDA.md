@@ -134,7 +134,15 @@ On x86_64 the engine now avoids by itself what NVGMetal cannot compile yet; Appl
   `STRATA_METAL_MM_BACKEND=m3` tries it again after an NVGMetal fix; remove the x86 branch in `quantized.cpp` then.
 - `strata`: without Metal 4, `STRATA_METAL_PROMPT=window` and `STRATA_METAL_PROMPT_GEMM=0` are set unless you set them.
 
-Still to check on the Mac: build, `ctest -L gpu`, tiny-model inference without any variable, `gemv_parity`.
+Checked on the Mac at `9dbef2282` (2026-12-22, no GPU work):
+
+- `engine/metal` builds. `ctest -LE gpu`: 36 pass, 2 skipped, 2 fail (`poly_cpu_x4_test*`, the IQ8 rounding
+  described above; both pass with `STRATA_POLY_CPU_IQ8=0`).
+- `test_setup_mac.py` (67) and `test_metal_poly_setup.py` (41, run with `PYTHONPATH=terminal`) pass. Other
+  `test_setup_*.py` files fail on this Mac (system Python 3.9, no `jinja2`/`numpy`) exactly as they do at the fork
+  point `e61f1179f`, so the Intel changes add no failure.
+
+Left for a GPU test window: `ctest -L gpu`, tiny-model inference without any variable, `gemv_parity`.
 
 ## Scope and safety
 

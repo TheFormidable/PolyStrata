@@ -200,7 +200,11 @@ else()
 endif()
 if(STRATA_OWN_CPU_QUANT)
   set(STRATA_QUANT_ROOT ${STRATA_ROOT})
-  set(STRATA_CPU_X86 OFF)
+  if(CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")   # an Intel Mac: the x86 tiers
+    set(STRATA_CPU_X86 ON)
+  else()
+    set(STRATA_CPU_X86 OFF)
+  endif()
   include(${STRATA_ROOT}/cmake/backends/quant.cmake)
   strata_quant_layer()
 endif()
@@ -224,6 +228,22 @@ set(STRATA_METAL_HOST_SOURCES
   ${S}/spec/suffix_drafter.cpp ${S}/spec/controller.cpp ${S}/spec/draft_policy.cpp ${S}/spec/draft_source.cpp
   ${S}/kernels/cpu/pool.cpp ${S}/kernels/cpu/expert_layout.cpp ${S}/kernels/cpu/native_expert.cpp
   ${S}/kernels/cpu/hadamard.cpp ${S}/kernels/cpu/tq_cpu.cpp)   # Gyro: the Hadamard rotation, the scalar trellis rows
+# An Intel Mac: the host's CPU expert kernels are the x86 ones, each file with the flags cmake/backends/cpu.cmake gives
+# it (the engine picks at run time by CPUID, so the AVX-512 files are built but only run where the CPU has it).
+if(CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
+  set(_k ${S}/kernels/cpu)
+  list(APPEND STRATA_METAL_HOST_SOURCES ${_k}/expert.cpp ${_k}/q2_avx2.cpp ${_k}/q2_avx1.cpp ${_k}/iq_avx512.cpp ${_k}/iq_avx2.cpp
+    ${_k}/iq_avx1.cpp ${_k}/kq_avx2.cpp ${_k}/kq_avx512.cpp ${_k}/kq_avx1.cpp ${_k}/nvfp4_avx512.cpp ${_k}/nvfp4_avx2.cpp
+    ${_k}/tq_avx2.cpp ${_k}/tq_avx512.cpp)
+  set(_avx2 "-mavx2;-mfma;-mf16c")
+  set(_avx512 "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c")
+  set_source_files_properties(${_k}/expert.cpp ${_k}/kq_avx512.cpp ${_k}/tq_avx512.cpp PROPERTIES COMPILE_OPTIONS "${_avx512}")
+  set_source_files_properties(${_k}/iq_avx512.cpp ${_k}/nvfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS "${_avx512};-mavx512vpopcntdq;-mbmi2")
+  set_source_files_properties(${_k}/q2_avx2.cpp ${_k}/iq_avx2.cpp ${_k}/kq_avx2.cpp ${_k}/nvfp4_avx2.cpp ${_k}/tq_avx2.cpp
+                              PROPERTIES COMPILE_OPTIONS "${_avx2}")
+  set_source_files_properties(${_k}/kq_avx1.cpp PROPERTIES COMPILE_OPTIONS "-mavx")
+  set_source_files_properties(${_k}/q2_avx1.cpp ${_k}/iq_avx1.cpp PROPERTIES COMPILE_OPTIONS "-msse4.2;-mavx;-mno-avx2;-mno-fma;-mno-f16c")
+endif()
 set_source_files_properties(${S}/core/device.cu ${S}/core/pinned.cu
                             PROPERTIES LANGUAGE CXX)
 
@@ -264,6 +284,15 @@ target_link_libraries(mtl4_barrier_probe PRIVATE strata_gpu_metal)
 
 # The smaller-family engine keeps the shared line protocol, expert cache, CPU
 # experts, batching, conversations and speculative decoding.
+# An Intel Mac: strata-poly's own AVX2 / AVX-VNNI IQ expert dots (as cmake/strata_poly.cmake builds them for x86).
+if(STRATA_METAL_POLY AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
+  add_library(strata_poly_cpu_iq8 STATIC ${S}/poly/cpu_iq_avx2_8row.cpp ${S}/poly/cpu_iq2xs_avx2.cpp ${S}/poly/cpu_iq_avxvnni_8row.cpp)
+  target_include_directories(strata_poly_cpu_iq8 PRIVATE ${STRATA_ROOT}/include)
+  target_compile_definitions(strata_poly_cpu_iq8 PUBLIC STRATA_POLY_HAVE_CPU_IQ8=1 STRATA_POLY_HAVE_CPU_IQ8_VNNI=1)
+  set_source_files_properties(${S}/poly/cpu_iq_avx2_8row.cpp ${S}/poly/cpu_iq2xs_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+  set_source_files_properties(${S}/poly/cpu_iq_avxvnni_8row.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-mavxvnni")
+  set_property(SOURCE ${S}/poly/cpu_experts.cpp APPEND PROPERTY COMPILE_DEFINITIONS STRATA_POLY_HAVE_IQ2XS_AVX2=1)
+endif()
 if(STRATA_METAL_POLY)
   if(NOT TARGET strata_poly_xgrammar)
     add_subdirectory(${STRATA_ROOT}/third_party/xgrammar ${CMAKE_CURRENT_BINARY_DIR}/xgrammar EXCLUDE_FROM_ALL)
@@ -301,6 +330,9 @@ if(STRATA_METAL_POLY)
     ${S}/spec/suffix_drafter.cpp)
   # the CPU experts' rows and the tensor types read on the host are the Strata quant layer's: no ggml
   target_link_libraries(strata-poly PRIVATE strata_poly_metal_kernels strata_poly_xgrammar strata_quant)
+  if(TARGET strata_poly_cpu_iq8)
+    target_link_libraries(strata-poly PRIVATE strata_poly_cpu_iq8)
+  endif()
   target_compile_definitions(strata-poly PRIVATE STRATA_VERSION="0.1.63-metal-poly" STRATA_POLY_HAVE_DISK_STORE=1)
   if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
     target_sources(strata-poly PRIVATE ${S}/poly/cpu_experts_sme.cpp)
@@ -595,6 +627,16 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
   add_executable(poly_cpu_x4_test ${S}/poly/cpu_x4_test.cpp ${S}/poly/cpu_experts.cpp)
   target_include_directories(poly_cpu_x4_test PRIVATE ${S}/poly)
   target_link_libraries(poly_cpu_x4_test PRIVATE strata_quant Threads::Threads)
+  if(TARGET strata_poly_cpu_iq8)
+    target_link_libraries(poly_cpu_x4_test PRIVATE strata_poly_cpu_iq8)
+  endif()
+  if(TARGET strata_poly_cpu_iq8)
+    add_executable(poly_cpu_iq8_test ${S}/poly/cpu_iq8_test.cpp ${S}/poly/cpu_experts.cpp)
+    target_include_directories(poly_cpu_iq8_test PRIVATE ${S}/poly)
+    target_link_libraries(poly_cpu_iq8_test PRIVATE strata_poly_cpu_iq8 strata_quant Threads::Threads)
+    add_test(NAME poly_cpu_iq8_test COMMAND poly_cpu_iq8_test)
+    set_tests_properties(poly_cpu_iq8_test PROPERTIES LABELS "metal;poly;cpu" SKIP_RETURN_CODE 77)
+  endif()
   add_test(NAME poly_cpu_x4_test COMMAND poly_cpu_x4_test)
   set_tests_properties(poly_cpu_x4_test PROPERTIES LABELS "metal;poly;cpu")
   add_test(NAME poly_cpu_x4_test_neon_multirow COMMAND poly_cpu_x4_test)
@@ -803,6 +845,9 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
   add_library(poly_engine_test_host STATIC ${poly_engine_test_sources})
   target_include_directories(poly_engine_test_host PUBLIC ${S}/poly ${_strata_ggml_root}/ggml/include ${_strata_ggml_root}/ggml/src)
   target_link_libraries(poly_engine_test_host PUBLIC strata_poly_metal_kernels ggml-cpu ggml-base)
+  if(TARGET strata_poly_cpu_iq8)
+    target_link_libraries(poly_engine_test_host PUBLIC strata_poly_cpu_iq8)
+  endif()
   if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
     target_compile_definitions(poly_engine_test_host PUBLIC ACCELERATE_NEW_LAPACK STRATA_HAS_METAL_SME=1)
     target_link_libraries(poly_engine_test_host PUBLIC "-framework Accelerate")

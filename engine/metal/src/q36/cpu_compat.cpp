@@ -13,6 +13,7 @@
 #include "strata/kernels/cpu/nvfp4_avx512.hpp"
 #include <stdexcept>
 namespace strata::metal_engine { [[noreturn]] void missing(const char* n){throw std::logic_error(n);} }
+#if !defined(__x86_64__)   // an Intel Mac links the real x86 rows from strata_metal_host
 namespace strata::kernels::cpu { void act_quant_q8_1(const float * p0, int p1, ActQ & p2) { strata::metal_engine::missing("strata::kernels::cpu::act_quant_q8_1"); } }
 namespace strata::kernels::cpu { void act_quant_q8_1_avx1(const float * p0, int p1, ActQ & p2) { strata::metal_engine::missing("strata::kernels::cpu::act_quant_q8_1_avx1"); } }
 namespace strata::kernels::cpu { void act_quant_q8_1_avx2(const float * p0, int p1, ActQ & p2) { strata::metal_engine::missing("strata::kernels::cpu::act_quant_q8_1_avx2"); } }
@@ -57,3 +58,4 @@ void nvfp4_512_rows(const uint8_t*, size_t, int, const void* const*, int, float*
 }
 
 namespace strata::kernels::cpu { void iq256_gu_rows_exact_one(int p0, const uint8_t * p1, size_t p2, size_t p3, int p4, const void * p5, float * p6, int p7, int p8) { strata::metal_engine::missing("strata::kernels::cpu::iq256_gu_rows_exact_one"); } }
+#endif

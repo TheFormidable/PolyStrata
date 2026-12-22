@@ -76,6 +76,14 @@ class MacCheck(unittest.TestCase):
         self.assertIn("macOS 15", p)
         self.assertIn("xcode-select --install", p)
 
+    def test_intel_mac_opt_in(self):     # docs/MAC_INTEL_CUDA.md
+        with mock.patch.object(M.platform, "machine", return_value="x86_64"):
+            info = M.mac_info(fake_run({**M5, "machdep.cpu.brand_string": "AMD Ryzen 5 5500", "hw.optional.arm64": ""}))
+        with mock.patch.dict(os.environ, {"STRATA_INTEL_MAC": ""}):
+            self.assertIn("Apple Silicon", " ".join(M.mac_problems(info)))
+        with mock.patch.dict(os.environ, {"STRATA_INTEL_MAC": "1"}):
+            self.assertEqual(M.mac_problems(info), [])
+
 
 class Recommendation(unittest.TestCase):
     def test_by_memory(self):

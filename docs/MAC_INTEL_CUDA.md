@@ -126,6 +126,16 @@ cd engine/build-metal && ./strata-poly --model tiny-lfm.gguf --tokens 1,2,3,4,5 
 - Reading the code, unconfirmed: the `strata` engine compiles `prompt.metal` unless `STRATA_METAL_PROMPT_GEMM=0`, so on
   macOS 15 it likely needs that setting.
 
+## Intel Mac defaults added from the cloud (not yet run on the Mac)
+
+On x86_64 the engine now avoids by itself what NVGMetal cannot compile yet; Apple Silicon is unchanged.
+
+- `strata-poly`: the matrix backend `auto` stops at scalar instead of probing `mm_m3` (which never returns).
+  `STRATA_METAL_MM_BACKEND=m3` tries it again after an NVGMetal fix; remove the x86 branch in `quantized.cpp` then.
+- `strata`: without Metal 4, `STRATA_METAL_PROMPT=window` and `STRATA_METAL_PROMPT_GEMM=0` are set unless you set them.
+
+Still to check on the Mac: build, `ctest -L gpu`, tiny-model inference without any variable, `gemv_parity`.
+
 ## Scope and safety
 
 - This is opt-in and does not change Windows, Linux or Apple Silicon defaults.

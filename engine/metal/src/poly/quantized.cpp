@@ -105,6 +105,10 @@ MmBackend mm_backend() {
     case MmBackendPref::Auto:
     default:
         if(mm_m4_ready()) return MmBackend::Metal4Mpp;
+#if defined(__x86_64__)
+        // Intel Mac (NVGMetal): compiling the mm_m3 kernels never returns, so it cannot be probed; =m3 still tries it
+        return MmBackend::None;
+#endif
         if(mm_m3_ready()) return MmBackend::Metal3Simdgroup;
         return MmBackend::None;
     }

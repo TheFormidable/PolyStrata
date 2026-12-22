@@ -1813,6 +1813,14 @@ bool Window::stream_arena(std::string& err) {
                                                      "a Mac that runs short of memory can freeze (watchdog panics seen at 90+ GB "
                                                      "resident of 128)" : "");
     }
+#if defined(__x86_64__)
+    // Intel Mac: the prompt chain and the matrix-unit prompt need prompt.metal (Metal 4). Without it, prompts go through
+    // the decode window; a value the user set is kept.
+    if (!cx_->supports_metal4()) {
+        setenv("STRATA_METAL_PROMPT", "window", 0);
+        setenv("STRATA_METAL_PROMPT_GEMM", "0", 0);
+    }
+#endif
     const char* epg = std::getenv("STRATA_METAL_PROMPT_GEMM");
     const bool pg_on = !(epg && std::string(epg) == "0");
     bool minimal = false;   // the arena's least layout (the min slots) is not shrunk further: it goes ahead, filled in steps

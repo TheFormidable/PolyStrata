@@ -201,11 +201,14 @@ bool pin_to(int cpu_index) {
 #if defined(_WIN32)
     if (cpu_index < 0 || cpu_index >= 64) return false;
     return SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR) 1 << cpu_index) != 0;
-#else
+#elif defined(__linux__)
     cpu_set_t s;
     CPU_ZERO(&s);
     CPU_SET(cpu_index, &s);
     return sched_setaffinity(0, sizeof s, &s) == 0;
+#else
+    (void) cpu_index;
+    return false;
 #endif
 }
 

@@ -275,7 +275,7 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-#if !defined(_WIN32)
+#if defined(__linux__)
     if (cpu_pin >= 0) {
         cpu_set_t set;
         CPU_ZERO(&set);

@@ -49,7 +49,9 @@
 #include <sys/vfs.h>
 #endif
 #include <unistd.h>
+#ifdef __linux__
 #include <linux/mman.h>
+#endif
 #ifndef MAP_HUGE_2MB
 #define MAP_HUGE_2MB (21 << 26)
 #endif
@@ -455,6 +457,14 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
         return (uint8_t*) map + kSharedArenaHeaderBytes;
     }
 
+#ifdef __APPLE__
+    // macOS has neither hugetlb nor transparent huge pages: plain anonymous pages.
+    (void) numa_placeable;
+    void* m = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    got = PageBacking::NormalPages;
+    note = "4 KB pages (macOS)";
+    return m == MAP_FAILED ? nullptr : m;
+#else
     // STRATA_NO_LARGEPAGES=1 is the same-run A/B switch the Windows branch documents; honor it
     // here too, so the large-page path can be compared without changing the pool or rebooting.
     // STRATA_NUMA_ARENA=1 also uses 4 KB pages (MADV_NOHUGEPAGE) so per-role NUMA slices can be placed on separate sockets.
@@ -551,6 +561,7 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
         note += "; transparent huge pages requested (MADV_HUGEPAGE)";
     }
     return p;
+#endif
 #endif
 }
 

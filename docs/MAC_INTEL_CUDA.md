@@ -68,6 +68,13 @@ It does **not** establish that PolyStrata's CUDA engine builds or runs. In parti
 5. **Kernel correctness:** compare quant/dequant, attention, MoE and representative prefill/decode kernels against CPU references on the RTX 5050.
 6. **Inference and memory:** validate GGUF loading, 8 GB VRAM budgeting, expert streaming, KV cache, sustained generation and correctness under memory pressure.
 
+## Metal engine on Intel (no CUDA)
+
+`engine/metal` builds on x86_64 (x86 CPU kernels; AVX-512 files are built but picked only where the CPU has it). `setup.sh`
+downloads the x86_64 Python there, and `STRATA_INTEL_MAC=1 ./setup.sh` passes the Apple Silicon check. It is meant for an
+RTX 5050 behind XNU-NVG's Metal (NVGMetal); no other Intel GPU was tried. Setup still sizes models by system RAM, as on
+unified memory, so pick `--model` and `--context` for the card's 8 GB yourself.
+
 ## Scope and safety
 
 - This is opt-in and does not change Windows, Linux or Apple Silicon defaults.

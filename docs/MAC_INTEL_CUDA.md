@@ -108,6 +108,14 @@ Qwen3.5-9B Q4_K_M (Unsloth, 5.7 GB, `general.architecture` `qwen35`, dense: no e
 tools/macos_cuda_ask.sh "your question"            # one question, no chat memory; MAX_NEW=256
 ```
 
+### PolyStrata vs llama.cpp, decode (2026-12-22)
+
+Same prompt ids, greedy, context 2048, 128 new tokens, no draft or lookup, five alternated pairs, all layers on the card:
+`strata-poly` 50.29 ± 0.03 t/s, llama.cpp (`-ngl 99 -b 32 -ub 32`) 54.52 ± 0.06 t/s: +8.4 % (95 % CI 8.2–8.6 %,
+rooflab `stats ab`). 700-token runs under NVML: both at 100 % / 98 % GPU and the 130 W limit; memory controller
+88 % (PolyStrata) against 94 % (llama.cpp). `--no-graphs` changes under 1 %. So the gap is inside PolyStrata's
+decode kernels (memory bandwidth reached), not the machine or launch overhead. Not yet profiled per kernel.
+
 ## Metal engine on Intel (no CUDA)
 
 `engine/metal` builds on x86_64 (x86 CPU kernels; AVX-512 files are built but picked only where the CPU has it). `setup.sh`

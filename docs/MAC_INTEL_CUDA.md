@@ -261,3 +261,12 @@ AD-Uncensored IQ2_XXS, contexto 8192, KV 8 bits (`int8` / `q8_0`), reserva de VR
 
 Cargas con los kernels ya compilados. VRAM sin medir (NVML no respondió). Sin Xid. Strata exige `--spec 2` con
 este pack (sin drafter); `strata-poly` no admite `--kv int8` en qwen4.
+
+## Falta probar en el Mac (22-12-2026)
+
+Hecho: PolyStrata lista Qwen4 (mismos archivos, enlaces duros); borrar modelo (con uno de prueba); comparación de motores.
+
+- En las dos apps, con GPU: cargar Qwen4, chat, agente con aprobación, benchmark, ajuste, parar.
+- PolyStrata: volver a cargar Qwen3.5 (regresión).
+- Imágenes, ajustes, descargas desde la app; VRAM (NVML no respondió).
+- Clics en la ventana real. Los cuadrados negros los lleva el hilo de Metal.

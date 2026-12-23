@@ -1,6 +1,6 @@
 #!/bin/bash
-# Intel macOS + XNU-NVG CUDA: PolyStrata's web panel (terminal/serve, a monitor, no chat) on strata-poly, port 8080.
-#   tools/macos_cuda_gui.sh [model.gguf]     CTX=4096 PORT=8080; Ctrl-C stops the model and frees the GPU lock
+# Intel macOS + XNU-NVG CUDA: PolyStrata's web panel (terminal/serve, a monitor, no chat) on strata-poly, port 8095.
+#   tools/macos_cuda_gui.sh [model.gguf]     CTX=4096 PORT=8095; Ctrl-C stops the model and frees the GPU lock
 # The API is on the same port (/v1/chat/completions). Python packages go into terminal/.venv only.
 set -euo pipefail
 R=$(cd "$(dirname "$0")/.." && pwd)
@@ -28,4 +28,4 @@ until mkdir "$L" 2>/dev/null; do echo "GPU busy: $(cat "$L/owner" 2>/dev/null)" 
 me="polystrata gui $$"; echo "$me" > "$L/owner"
 trap '[ "$(cat "$L/owner" 2>/dev/null)" = "$me" ] && rm -rf "$L"' EXIT; trap 'exit 130' INT TERM HUP
 cd "$R/terminal"
-"$V/bin/python" -m serve.server --engine strata --config "$W/run.json" --port "${PORT:-8080}" --open
+"$V/bin/python" -m serve.server --engine strata --config "$W/run.json" --port "${PORT:-8095}" --open

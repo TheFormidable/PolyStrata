@@ -119,8 +119,17 @@ decode kernels (memory bandwidth reached), not the machine or launch overhead. N
 ## Web panel
 
 `tools/macos_cuda_gui.sh` serves `terminal/serve` (monitor only, no chat; OpenAI API on the same port) on
-`http://127.0.0.1:8080` with the CUDA `strata-poly` and Qwen3.5-9B, holding the GPU lock while it runs. Checked with
+`http://127.0.0.1:8095` with the CUDA `strata-poly` and Qwen3.5-9B, holding the GPU lock while it runs. Checked with
 the mock engine and the engine command line only; **not yet run with the real engine**.
+
+## Desktop app (Strata.app, x86_64)
+
+The desktop app removed from this fork on 2026-11-22 builds for Intel on branch `experimental/macos-intel-app`
+(`app/desktop`, Node 24.12, stable Rust; `tauri build --bundles app`). It was built without the agent harness,
+Control and engine bundles, so it cannot download or load models itself. Start `tools/macos_cuda_gui.sh` (port 8095),
+open the app, add a custom OpenAI-chat connection `http://127.0.0.1:8095/v1` with model `qwen3.5-9b` and chat with
+that model. Checked: the app opens, and its host chats through such a connection with the **mock** engine; not tried
+with `strata-poly` on the card.
 
 ## CUDA tests (state on 2026-12-22)
 

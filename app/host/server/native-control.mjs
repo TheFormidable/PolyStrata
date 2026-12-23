@@ -106,7 +106,7 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
  /* --prompt-cache-spread (#6469): keeps checkpoints geometrically spaced back through long agent chats so compaction resumes near the cut instead of re-reading from the system prompt. On by default in the packaged desktop app for Flash-Next/Gyro models. */
  function promptCacheSpread(){
   const custom=typeof preferences.promptCacheSpread==='boolean';
-  return {enabled:custom?preferences.promptCacheSpread:packaged,customized:custom};
+  return {enabled:custom?preferences.promptCacheSpread:packaged&&!(process.platform==='darwin'&&process.arch==='x64'),customized:custom};
  }
  function savePromptCacheSpread(enabled){
   if(enabled!==null&&typeof enabled!=='boolean')throw new Error('Choose on, off, or default.');

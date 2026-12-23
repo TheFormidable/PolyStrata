@@ -18,7 +18,20 @@ mkdir -p "$D"
 URL=$(git -C "$R" remote get-url origin); P=$D/poly-src
 [ -d "$P/.git" ] || git clone --depth 1 -b experimental/macos-intel-cuda "$URL" "$P"
 git -C "$P" pull -q --ff-only
-"$P/tools/macos_cuda_build.sh" strata-poly
+# The published engine when there is one (ENGINES=none compiles), checked against the release's SHA256SUMS.
+E=${ENGINES:-https://github.com/TheFormidable/xnu-nvg/releases/download/motores-0.1}; N=strata-poly; T=$D/engine
+mkdir -p "$T"
+if [ "$E" != none ] && curl -fL --retry 3 -sS -o "$T/SHA256SUMS" "$E/SHA256SUMS" && curl -fL --retry 3 -sS -o "$T/$N.tar.gz" "$E/$N-macos-x86_64.tar.gz"; then
+  want=$(awk -v f="$N-macos-x86_64.tar.gz" '{sub(/^\*/,"",$2)} $2==f{print $1}' "$T/SHA256SUMS")
+  [ -n "$want" ] && [ "$(shasum -a 256 "$T/$N.tar.gz" | cut -d' ' -f1)" = "$want" ] || { echo "SHA-256 mismatch: $N" >&2; exit 1; }
+  rm -rf "$T/$N"; tar -xzf "$T/$N.tar.gz" -C "$T"
+  ln -sfn "$X/build" "$T/$N/cuda"   # the CUDA libraries are not redistributed: xnvg-cuda setup makes them
+  printf '#!/bin/sh\nexec "%s" "$@"\n' "$T/$N/bin/$N" > "$T/$N-run"; chmod +x "$T/$N-run"
+  export ENGINE=$T/$N-run
+else
+  echo "no published engine at $E: compiling" >&2
+  "$P/tools/macos_cuda_build.sh" strata-poly
+fi
 [ -x "$D/venv/bin/python" ] || python3 -m venv "$D/venv"
 "$D/venv/bin/pip" install -q -r "$P/terminal/requirements.txt"
 A=$R/app/desktop

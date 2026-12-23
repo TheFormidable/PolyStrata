@@ -8,7 +8,7 @@ R=$(cd "$(dirname "$0")/../../.." && pwd)
 POLY=${POLY:-$R/../wt-polycuda}
 M=${1:-$HOME/Downloads/Qwen3.5-9B-Q4_K_M.gguf}
 APP=${APP:-$R/app/desktop/src-tauri/target/release/bundle/macos/Strata.app}
-B=$POLY/engine/build-cuda/strata-poly; PY=${PYENV:-$POLY/terminal/.venv}/bin/python
+B=${ENGINE:-$POLY/engine/build-cuda/strata-poly}; PY=${PYENV:-$POLY/terminal/.venv}/bin/python
 for f in "$APP" "$B" "$PY"; do [ -e "$f" ] || { echo "missing $f" >&2; exit 2; }; done
 C=$APP/Contents/Resources/control
 rm -rf "$C"; mkdir -p "$C/python/bin"

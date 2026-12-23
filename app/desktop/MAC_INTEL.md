@@ -20,11 +20,10 @@ Harness: github.com/deepseek-ai/deepseek-harness, commit 571902028a75 (con otro 
 En su copia, con Node 24: `corepack pnpm install --frozen-lockfile && corepack pnpm run build:artifacts`. Después:
 `STRATA_HARNESS_COMMIT=571902028a75c64c1d767f4ae5fd099485f0ddf0 node app/desktop/scripts/stage-harness.mjs --src <copia> --out app/desktop/intel-install/components/harness`
 
-## Cambios hechos desde la nube (sin probar en un Mac)
-- Instalar en cualquier Mac Intel con xnu-nvg: `tools/install_app.sh`.
-- La app trata la NVIDIA como CUDA (antes Metal) y tiene `nvidia-smi` propio sobre NVML (`tools/nvidia_smi_mac.py`).
-
-Probar en el Mac: (1) `tools/install_app.sh` de principio a fin; (2) `~/Library/Application Support/Strata-CUDA*/install/bin/nvidia-smi --query-gpu=name,memory.total,memory.used,power.draw --format=csv,noheader`;
-(3) Hardware y monitor muestran la RTX una sola vez y con VRAM; (4) descargar, cargar, chat, agente con aprobar, benchmark, ajuste, imágenes, parar y borrar (con un modelo de prueba).
-
-No puede funcionar: "Actualizar" el motor (no hay binarios publicados para Intel). En 8 GB, los modelos mayores que la VRAM usan RAM y disco y van más lentos.
+## Probado en el Mac (23-12-2026, RTX 5050)
+- GPU una vez con 8 GB; catálogo, ajustes, parar, borrar (archivo de prueba): andan.
+- Qwen3.5-9B: carga 41 s, chat ~75 tok/s, agente con aprobación, benchmark 51 tok/s, tune.
+- Qwen4-35B AD-Uncensored IQ2_XXS (ya descargado, aparece como instalado, no en el catálogo de descarga): carga 46 s, chat y benchmark ~56 tok/s, agente.
+- Arreglado: `nvidia-smi` sin NVML, motor marcado como no compatible (sm_120) y `--pool-workers` que strata-poly rechaza (rompía el tune).
+- No hay: generar imágenes, actualizar motor. Sin probar: clics en la ventana, descarga, autotune.
+- `tools/install_app.sh` no se probó (descarga motor, pip, npm).

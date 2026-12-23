@@ -75,7 +75,10 @@ export function resourceSettings(config,hardware,profile,model={},values={}){
   remove('--pool-workers');if(baseline.workers>0)args.push('--pool-workers',String(baseline.workers));
  }
  const cores=Number(hardware?.cpu?.cores)||0;
- if(profile==='work'&&cores>1){
+ /* strata-poly has no --pool-workers and exits on it ("unknown option"); remove one a settings file already holds. */
+ const poly=/strata-poly(\.exe)?$/i.test(String(config.exe??''));
+ if(poly)remove('--pool-workers');
+ else if(profile==='work'&&cores>1){
   const at=args.indexOf('--pool-workers'),previous=at>=0?Number(args[at+1]):0;
   /* 80% of the physical cores rounded UP, never more than the cores less the host thread (the engine's own count): floor(0.8 x 6) = 4 ran 8-10% slower than the engine's 5 on a 6-core Ryzen (notes-023-tune.md); 12 logical threads gave 9 in 0.2.1. */
   const workers=Math.max(1,Math.min(cores-1,Math.ceil(cores*.8)));remove('--pool-workers');

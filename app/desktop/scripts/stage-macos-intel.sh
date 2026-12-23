@@ -1,0 +1,44 @@
+#!/bin/bash
+# Intel Mac + XNU-NVG CUDA: give a built Strata.app its model manager (Control) and one model on our local strata-poly.
+# Everything stays in the checkouts (not portable): Control's python is POLY's terminal/.venv, the run config is in
+# app/desktop/intel-install (STRATA_INSTALL_DIR, set in the app's Info.plist). Run after `tauri build --bundles app`.
+set -euo pipefail
+R=$(cd "$(dirname "$0")/../../.." && pwd)
+POLY=${POLY:-$R/../wt-polycuda}
+M=${1:-$HOME/Downloads/Qwen3.5-9B-Q4_K_M.gguf}
+APP=$R/app/desktop/src-tauri/target/release/bundle/macos/Strata.app
+B=$POLY/engine/build-cuda/strata-poly; PY=$POLY/terminal/.venv/bin/python
+for f in "$APP" "$B" "$PY" "$M"; do [ -e "$f" ] || { echo "missing $f" >&2; exit 2; }; done
+C=$APP/Contents/Resources/control
+rm -rf "$C"; mkdir -p "$C/python/bin"
+for d in strata.py setup.py strata_cli strata_control serve tools data; do cp -R "$R/terminal/$d" "$C/$d"; done
+find "$C" -name __pycache__ -type d -prune -exec rm -rf {} +
+printf '#!/bin/sh\nexec "%s" "$@"\n' "$PY" > "$C/python/bin/python3"; chmod +x "$C/python/bin/python3"
+printf '{"component":"control","version":"0.2.20","target":"darwin-x64"}\n' > "$C/BUNDLE.json"
+I=$R/app/desktop/intel-install; mkdir -p "$I"
+"$PY" "$POLY/terminal/tools/strata_tokenizer.py" --gguf "$M" --out "$I/qwen3.5-9b" >/dev/null
+"$PY" - "$I" "$B" "$M" <<'PY'
+import json, sys
+i, exe, model = sys.argv[1:]
+json.dump({"exe": exe, "cwd": i, "tokenizer": i + "/qwen3.5-9b/tokenizer", "arch": "qwen35", "model_name": "qwen3.5-9b", "backend": "cuda",
+           "args": ["--model", model, "--max-context", "4096", "--prompt-batch", "32", "--threads", "6", "--no-draft"]},
+          open(i + "/strata-qwen35.json", "w"), indent=1)
+PY
+# the engine component: our local strata-poly, unsigned and marked local
+K=$I/components; G=$K/engine/local-cuda; rm -rf "$K/engine"; mkdir -p "$G"; cp "$B" "$G/strata-poly"
+"$PY" - "$G" <<'PY'
+import hashlib, json, sys
+g = sys.argv[1]; data = open(g + "/strata-poly", "rb").read()
+json.dump({"schema_version": 2, "id": "strata-engine", "name": "strata-engine", "version": "0.2.20", "build_id": "intel-local",
+           "platform": "macos-x86_64", "backend": "cuda", "archs": ["sm_90"], "entrypoint": "strata-poly", "local": True,
+           "files": [{"path": "strata-poly", "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}]},
+          open(g + "/engine-component.json", "w"), indent=1)
+PY
+STRATA_COMPONENTS_DIR="$K" STRATA_ENGINE_BACKEND=cuda "$PY" "$C/strata.py" components use local-cuda >/dev/null
+find "$C" -name __pycache__ -type d -prune -exec rm -rf {} +
+P=$APP/Contents/Info.plist
+/usr/libexec/PlistBuddy -c "Delete :LSEnvironment" "$P" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Add :LSEnvironment dict" -c "Add :LSEnvironment:STRATA_INSTALL_DIR string $I" \
+  -c "Add :LSEnvironment:STRATA_COMPONENTS_DIR string $K" -c "Add :LSEnvironment:STRATA_ENGINE_BACKEND string cuda" "$P"
+codesign --force --deep --sign - "$APP"
+echo "ok: $APP"

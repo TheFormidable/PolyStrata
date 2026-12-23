@@ -11,7 +11,7 @@ B=$POLY/engine/build-cuda/strata-poly; PY=$POLY/terminal/.venv/bin/python
 for f in "$APP" "$B" "$PY" "$M"; do [ -e "$f" ] || { echo "missing $f" >&2; exit 2; }; done
 C=$APP/Contents/Resources/control
 rm -rf "$C"; mkdir -p "$C/python/bin"
-for d in strata.py setup.py strata_cli strata_control serve tools data; do cp -R "$R/terminal/$d" "$C/$d"; done
+for d in strata.py setup.py strata_cli strata_control serve tools data; do cp -R "$POLY/terminal/$d" "$C/$d"; done
 find "$C" -name __pycache__ -type d -prune -exec rm -rf {} +
 printf '#!/bin/sh\nexec "%s" "$@"\n' "$PY" > "$C/python/bin/python3"; chmod +x "$C/python/bin/python3"
 printf '{"component":"control","version":"0.2.20","target":"darwin-x64"}\n' > "$C/BUNDLE.json"

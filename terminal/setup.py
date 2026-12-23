@@ -2230,6 +2230,9 @@ def cpu_info():
         n = out(["powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_Processor).Name"]).strip()
         name = n or name
         avx512 = bool(pf(41)) and _cpuid_avx512_full()
+    elif sys.platform == "darwin":                  # an Intel Mac has no /proc/cpuinfo
+        name = out(["sysctl", "-n", "machdep.cpu.brand_string"]).strip() or name
+        avx2 = "AVX2" in out(["sysctl", "-n", "machdep.cpu.leaf7_features"]).split()
     else:
         try:
             txt = open("/proc/cpuinfo").read()
@@ -2367,8 +2370,29 @@ def _cpuid_avx2() -> bool:
         return False
 
 
+def mac_nvidia_gpus():
+    """Intel Mac with XNU-NVG: no nvidia-smi, so read the cards from system_profiler. compute_cap and driver are not
+    reported there: STRATA_MAC_CUDA_ARCH / STRATA_MAC_NVIDIA_DRIVER (defaults: RTX 50 series, 620.85.02)."""
+    try:
+        cards = json.loads(out(["system_profiler", "-json", "SPDisplaysDataType"])).get("SPDisplaysDataType", [])
+    except ValueError:
+        return []
+    found = []
+    for c in cards:
+        name = str(c.get("sppci_model") or c.get("_name") or "")
+        mem = str(c.get("spdisplays_vram") or c.get("_spdisplays_vram") or "").split()
+        if "NVIDIA" not in name or len(mem) < 2 or not mem[0].isdigit():
+            continue
+        found.append({"index": len(found), "name": name, "vram_gb": float(mem[0]) / (1 if mem[1] == "GB" else 1024),
+                      "arch": os.environ.get("STRATA_MAC_CUDA_ARCH", "120" if "RTX 50" in name else ""),
+                      "driver": os.environ.get("STRATA_MAC_NVIDIA_DRIVER", "620.85.02")})
+    return found
+
+
 def gpus():
     """Every NVIDIA GPU, numbered as nvidia-smi numbers them (by PCI bus, the order the engine is told to use)."""
+    if sys.platform == "darwin":
+        return mac_nvidia_gpus()
     s = out(["nvidia-smi", "--query-gpu=index,name,memory.total,compute_cap,driver_version",
              "--format=csv,noheader,nounits"])
     found = []

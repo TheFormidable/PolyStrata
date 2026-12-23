@@ -180,7 +180,10 @@ async function detectGpus(platform, totalGb) {
   }
 
   const smi = await probe('nvidia-smi', ['--query-gpu=index,uuid,pci.bus_id,name,memory.total,driver_version','--format=csv,noheader,nounits']);
-  gpus.push(...parseNvidiaDevices(smi));
+  const nvidia=parseNvidiaDevices(smi);
+  // Intel Mac: the same card was already listed from system_profiler; nvidia-smi (ours, over NVML) replaces that entry.
+  if(platform==='darwin'&&nvidia.length)for(let i=gpus.length-1;i>=0;i--)if(gpus[i].backend==='cuda')gpus.splice(i,1);
+  gpus.push(...nvidia);
   if(platform==='linux') {
     const drm=await detectDrmGpus();
     for(const gpu of drm) {

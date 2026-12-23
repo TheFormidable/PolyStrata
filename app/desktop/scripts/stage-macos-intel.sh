@@ -55,9 +55,14 @@ json.dump({"schema_version": 2, "id": "strata-engine", "name": "strata-engine", 
 PY
 STRATA_COMPONENTS_DIR="$K" STRATA_ENGINE_BACKEND=cuda "$PY" "$C/strata.py" components use local-cuda >/dev/null
 find "$C" -name __pycache__ -type d -prune -exec rm -rf {} +
+# Intel Mac has no nvidia-smi: VRAM, telemetry, fit and benchmark ask it. Ours answers from NVIDIA's NVML.
+mkdir -p "$I/bin"; cp "$R/tools/nvidia_smi_mac.py" "$I/bin/"
+printf '#!/bin/sh\n: "${NVG_NVML:=%s}"\nexport NVG_NVML\nexec "%s" "%s" "$@"\n' "${XNU_NVG:-$HOME/xnu-nvg}/build/libnvidia-ml.dylib" \
+  "$PY" "$I/bin/nvidia_smi_mac.py" > "$I/bin/nvidia-smi"; chmod +x "$I/bin/nvidia-smi"
 P=$APP/Contents/Info.plist
 /usr/libexec/PlistBuddy -c "Delete :LSEnvironment" "$P" 2>/dev/null || true
 /usr/libexec/PlistBuddy -c "Add :LSEnvironment dict" -c "Add :LSEnvironment:STRATA_INSTALL_DIR string $I" \
+  -c "Add :LSEnvironment:PATH string $I/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
   -c "Add :LSEnvironment:STRATA_COMPONENTS_DIR string $K" -c "Add :LSEnvironment:STRATA_ENGINE_BACKEND string cuda" "$P"
 codesign --force --deep --sign - "$APP"
 echo "ok: $APP"

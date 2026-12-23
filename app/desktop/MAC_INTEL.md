@@ -27,3 +27,4 @@ En su copia, con Node 24: `corepack pnpm install --frozen-lockfile && corepack p
 - Arreglado: `nvidia-smi` sin NVML, motor marcado como no compatible (sm_120) y `--pool-workers` que strata-poly rechaza (rompía el tune).
 - No hay: generar imágenes, actualizar motor. Sin probar: clics en la ventana, descarga, autotune.
 - `tools/install_app.sh` no se probó (descarga motor, pip, npm).
+- `STRATA_POOL_SPIN_US=50` es el valor por defecto en macOS (con la CPU ocupada: 48 -> 54 tok/s en Qwen4; una corrida por caso).

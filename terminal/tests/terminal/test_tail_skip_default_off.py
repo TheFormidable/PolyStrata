@@ -67,7 +67,8 @@ class DefaultHelper(unittest.TestCase):
     def test_it_sets_an_unset_value_in_place_and_returns_the_dict(self):
         given = {"A": "1"}
         self.assertIs(ss.engine_env_defaults(given), given)
-        self.assertEqual(given, {"A": "1", NAME: "0"})
+        self.assertEqual(given, {"A": "1", **ss.ENGINE_START_DEFAULTS})
+        self.assertEqual(given[NAME], "0")
 
     def test_a_value_that_is_there_is_never_changed_not_even_an_empty_one(self):
         for value in ("7", "0", "", "3"):

@@ -13,4 +13,9 @@ Compilar: `tauri build --bundles app`, después `scripts/stage-macos-intel.sh [m
 | Abrir la .app | Probado antes de añadir Control; no repetido después |
 | Descargar modelo, descargar de memoria, importar GGUF, benchmark, ajuste, imágenes, actualizar | Sin probar |
 | Catálogo | Los modelos que ofrece son de 9-180 GB; con 8 GB de VRAM irían muy lentos |
-| Agente | No anda: falta el componente harness (DeepSeek Harness, hay que descargarlo) |
+| Agente (DeepSeek Harness) | Con modelo simulado ejecutó un comando; con Qwen sin probar |
+
+## Agente
+Harness: github.com/deepseek-ai/deepseek-harness, commit 571902028a75 (con otro fallan los parches de `stage-harness.mjs`).
+En su copia, con Node 24: `corepack pnpm install --frozen-lockfile && corepack pnpm run build:artifacts`. Después:
+`STRATA_HARNESS_COMMIT=571902028a75c64c1d767f4ae5fd099485f0ddf0 node app/desktop/scripts/stage-harness.mjs --src <copia> --out app/desktop/intel-install/components/harness`

@@ -49,7 +49,7 @@ K=$I/components; G=$K/engine/local-cuda; rm -rf "$K/engine"; mkdir -p "$G"; cp "
 import hashlib, json, sys
 g = sys.argv[1]; data = open(g + "/strata-poly", "rb").read()
 json.dump({"schema_version": 2, "id": "strata-engine", "name": "strata-engine", "version": "0.2.20", "build_id": "intel-local",
-           "platform": "macos-x86_64", "backend": "cuda", "archs": ["sm_90"], "entrypoint": "strata-poly", "local": True,
+           "platform": "macos-x86_64", "backend": "cuda", "archs": ["compute_90"], "entrypoint": "strata-poly", "local": True,
            "files": [{"path": "strata-poly", "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}]},
           open(g + "/engine-component.json", "w"), indent=1)
 PY
@@ -57,7 +57,11 @@ STRATA_COMPONENTS_DIR="$K" STRATA_ENGINE_BACKEND=cuda "$PY" "$C/strata.py" compo
 find "$C" -name __pycache__ -type d -prune -exec rm -rf {} +
 # Intel Mac has no nvidia-smi: VRAM, telemetry, fit and benchmark ask it. Ours answers from NVIDIA's NVML.
 mkdir -p "$I/bin"; cp "$R/tools/nvidia_smi_mac.py" "$I/bin/"
-printf '#!/bin/sh\n: "${NVG_NVML:=%s}"\nexport NVG_NVML\nexec "%s" "%s" "$@"\n' "${XNU_NVG:-$HOME/xnu-nvg}/build/libnvidia-ml.dylib" \
+# xnu-nvg/build in a plain checkout; else the one `xnvg-cuda setup` linked into the CUDA SDK.
+X=${XNU_NVG:-$HOME/xnu-nvg}; NVML=$X/build/libnvidia-ml.dylib
+[ -e "$NVML" ] || NVML=${XNU_NVG_VENDOR_ROOT:-$X/vendor-local}/cuda-sdk/lib/libnvidia-ml.dylib
+[ -e "$NVML" ] || echo "warning: no libnvidia-ml.dylib under $X: nvidia-smi will not answer" >&2
+printf '#!/bin/sh\n: "${NVG_NVML:=%s}"\nexport NVG_NVML\nexec "%s" "%s" "$@"\n' "$NVML" \
   "$PY" "$I/bin/nvidia_smi_mac.py" > "$I/bin/nvidia-smi"; chmod +x "$I/bin/nvidia-smi"
 P=$APP/Contents/Info.plist
 /usr/libexec/PlistBuddy -c "Delete :LSEnvironment" "$P" 2>/dev/null || true

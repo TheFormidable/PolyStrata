@@ -23,7 +23,7 @@ const PASSIVE_ENGINE_STATUS_MS = 45_000;
 /** A PC with only a model-shape engine (no generic package at all) has an engine: not "No engine for this PC". */
 export function withShapeEngine(report) {
   const shape = !report.usable && !report.installed?.length && !report.problems?.length && report.shapes?.find(s => s.usable);
-  return shape ? { ...report, usable: true, notice: null, engine: { version: shape.version, platform: report.platform, backend: shape.backend } } : report;
+  return shape ? { ...report, usable: true, notice: null, engine: shape.engine } : report;
 }
 
 export function bundledPython(dir, platform = process.platform) {

@@ -60,7 +60,7 @@ def set_arg(args, flag, value=None):
 def configs():
     s = strata_config()
     args = list(s["args"])
-    for f in ("--spec", "--mtp", "--kv-resident", "--draft-model"):       # Strata: no drafter (the engine has no --no-draft)
+    for f in ("--mtp", "--kv-resident", "--draft-model"):       # Strata: no drafter; its IQ pack needs --spec 2
         if f in args:
             del args[args.index(f):args.index(f) + 2]
     for k in [k for k in s if k.startswith("qwen4_mtp") or k in ("args_written", "user_args", "port")]:
@@ -79,7 +79,7 @@ def configs():
         subprocess.run([str(PY), str(POLY / "terminal/tools/strata_tokenizer.py"), "--gguf", str(shard), "--out", str(pack)], check=True)
     pargs = ["--model", str(shard), "--no-draft"]
     for flag, value in SAME:
-        pargs = set_arg(pargs, flag, value)
+        pargs = set_arg(pargs, flag, "q8_0" if flag == "--kv" else value)   # PolyStrata's name for an 8-bit KV on qwen4
     if "--ple-gguf" in s["args"]:                             # the word table Strata downloaded: same bytes PolyStrata
         pargs += ["--ple-gguf", s["args"][s["args"].index("--ple-gguf") + 1]]     # pins as ngram-Q8_0, under another name
     elif not shard.with_name(SHARD.replace("00001-of", "00002-of")).is_file():
@@ -216,6 +216,7 @@ try:
         if not a.mock and busy():
             fail("something started using the card:\n" + busy())
         results.append(run(name, *cfg[name], 8198 + i, nvml))
+        (out / f"{name}-result.json").write_text(json.dumps(results[-1], indent=1))
         time.sleep(0 if a.mock else 15)
 finally:
     if not a.mock and (lock / "owner").exists() and (lock / "owner").read_text().strip() == mine:

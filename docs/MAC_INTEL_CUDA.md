@@ -249,3 +249,15 @@ Contexto 8192, sin drafter, temperatura 0, mismos prompts. Probado solo con `--m
 Primera carga de Qwen4 en Strata (RTX 5050, AD-Uncensored IQ2_XXS): unos 6 minutos ("still starting" hasta
 322 s), la mayor parte compilando los kernels CUDA (PTX) una sola vez; quedan en `~/.nv/ComputeCache`.
 No es un bloqueo: el arranque se rinde a los 900 s (`engine_ready_s`).
+
+### Resultados (22-12-2026, RTX 5050 8 GB, Ryzen 5 5500, 32 GB; una sola corrida)
+
+AD-Uncensored IQ2_XXS, contexto 8192, KV 8 bits (`int8` / `q8_0`), reserva de VRAM 512 MiB, sin drafter.
+
+| motor | carga s | lectura tok/s (3723) | 1er token s | generación tok/s (largo / corto) | RAM pico GiB |
+|---|---|---|---|---|---|
+| PolyStrata `strata-poly` | 13,1 | 883 | 4,22 | 62,7 / 60,2 | 13,0 |
+| Strata `strata` q4_lite | 34,1 | 2159 | 1,72 | 36,4 / 42,8 | 12,1 |
+
+Cargas con los kernels ya compilados. VRAM sin medir (NVML no respondió). Sin Xid. Strata exige `--spec 2` con
+este pack (sin drafter); `strata-poly` no admite `--kv int8` en qwen4.

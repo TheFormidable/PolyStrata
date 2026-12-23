@@ -21,7 +21,7 @@ I=$R/app/desktop/intel-install; mkdir -p "$I"
 import json, sys
 i, exe, model = sys.argv[1:]
 json.dump({"exe": exe, "cwd": i, "tokenizer": i + "/qwen3.5-9b/tokenizer", "arch": "qwen35", "model_name": "qwen3.5-9b", "backend": "cuda",
-           "args": ["--model", model, "--max-context", "4096", "--prompt-batch", "32", "--threads", "6", "--no-draft"]},
+           "args": ["--model", model, "--max-context", "16384", "--prompt-batch", "32", "--threads", "6", "--no-draft"]},
           open(i + "/strata-qwen35.json", "w"), indent=1)
 PY
 # the engine component: our local strata-poly, unsigned and marked local

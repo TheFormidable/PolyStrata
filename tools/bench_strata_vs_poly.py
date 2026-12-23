@@ -70,7 +70,7 @@ def configs():
     s["args"], s["drafting"], s["log"] = args, "off", str(out / "strata-engine.log")
     shard = next((p for p in (x for x in map(pathlib.Path, s["args"]) if x.name == SHARD) if p.is_file()), None)
     if shard is None:
-        hit = glob.glob(str(pathlib.Path.home() / "**" / SHARD), recursive=True) if not os.environ.get("QWEN4_SHARD") else [os.environ["QWEN4_SHARD"]]
+        hit = [os.environ["QWEN4_SHARD"]] if os.environ.get("QWEN4_SHARD") else glob.glob(str(pathlib.Path.home() / "Documents/Strata/[Mm]odels/*" / SHARD))
         if not hit:
             fail(f"cannot find {SHARD}; set QWEN4_SHARD")
         shard = pathlib.Path(hit[0])

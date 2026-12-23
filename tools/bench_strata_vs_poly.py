@@ -37,6 +37,9 @@ def busy():
     return r
 
 
+SAME = (("--max-context", a.ctx), ("--kv", "int8"), ("--vram-reserve-mib", 512))
+
+
 def strata_config():
     """The run config the Strata app wrote for this build."""
     for p in sorted(glob.glob(str(STRATA / "app/desktop/intel-install/strata-*.json")), key=os.path.getmtime, reverse=True):
@@ -57,12 +60,14 @@ def set_arg(args, flag, value=None):
 def configs():
     s = strata_config()
     args = list(s["args"])
-    for f in ("--draft-model",):
+    for f in ("--spec", "--mtp", "--kv-resident", "--draft-model"):       # Strata: no drafter (the engine has no --no-draft)
         if f in args:
             del args[args.index(f):args.index(f) + 2]
-    ctx_flag = next((f for f in ("--max-context", "--max-ctx", "--ctx") if f in args), "--max-context")
-    s["args"] = set_arg(set_arg(args, ctx_flag, a.ctx), "--no-draft")
-    s.pop("drafting", None); s["mtp"] = False
+    for k in [k for k in s if k.startswith("qwen4_mtp") or k in ("args_written", "user_args", "port")]:
+        del s[k]
+    for flag, value in SAME:
+        args = set_arg(args, flag, value)
+    s["args"], s["drafting"], s["log"] = args, "off", str(out / "strata-engine.log")
     shard = next((p for p in (x for x in map(pathlib.Path, s["args"]) if x.name == SHARD) if p.is_file()), None)
     if shard is None:
         hit = glob.glob(str(pathlib.Path.home() / "**" / SHARD), recursive=True) if not os.environ.get("QWEN4_SHARD") else [os.environ["QWEN4_SHARD"]]
@@ -72,7 +77,9 @@ def configs():
     pack = out / "poly-pack"
     if not (pack / "tokenizer/vocab.json").exists():
         subprocess.run([str(PY), str(POLY / "terminal/tools/strata_tokenizer.py"), "--gguf", str(shard), "--out", str(pack)], check=True)
-    pargs = ["--model", str(shard), "--max-context", str(a.ctx), "--no-draft"]
+    pargs = ["--model", str(shard), "--no-draft"]
+    for flag, value in SAME:
+        pargs = set_arg(pargs, flag, value)
     if "--ple-gguf" in s["args"]:                             # the word table Strata downloaded: same bytes PolyStrata
         pargs += ["--ple-gguf", s["args"][s["args"].index("--ple-gguf") + 1]]     # pins as ngram-Q8_0, under another name
     elif not shard.with_name(SHARD.replace("00001-of", "00002-of")).is_file():
@@ -169,7 +176,8 @@ def run(name, root, cfg, port, nvml):
                 fail(f"{name}: not loaded after 15 minutes")
             time.sleep(1)
         load_s = round(time.time() - t0, 1)
-        ask(port, "Di hola.", 8)                                   # warm-up, not counted
+        ask(port, " ".join(f"Aviso {i}: la sala {i % 31} cerró a las {i % 24} horas." for i in range(a.paragraphs * 4)) + "\nResume.", 32)
+        ask(port, "Di hola.", 8)                                   # warm-up (first CUDA compilation), not counted
         long = " ".join(f"Nota {i}: el nodo {i * 7 % 101} envió {i * 13 % 997} paquetes por el enlace {i % 9}." for i in range(a.paragraphs * 4))
         r = ask(port, long + "\nResume las notas y explica qué enlaces se usan más.", a.tokens)
         short = ask(port, "Explica en detalle cómo funciona una caché de CPU.", a.tokens)

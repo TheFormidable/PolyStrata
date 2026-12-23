@@ -245,3 +245,7 @@ Otra versión: `QWEN4_BUILD=UD-Q4_K_XL`.
     python3 tools/bench_strata_vs_poly.py          # --mock prueba el script sin GPU
 
 Contexto 8192, sin drafter, temperatura 0, mismos prompts. Probado solo con `--mock` (la corrida real espera al modelo).
+
+Primera carga de Qwen4 en Strata (RTX 5050, AD-Uncensored IQ2_XXS): unos 6 minutos ("still starting" hasta
+322 s), la mayor parte compilando los kernels CUDA (PTX) una sola vez; quedan en `~/.nv/ComputeCache`.
+No es un bloqueo: el arranque se rinde a los 900 s (`engine_ready_s`).

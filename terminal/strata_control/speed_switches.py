@@ -18,6 +18,7 @@ turns "Faster long prompts" on, ``--set STRATA_KVA=off`` puts the default back (
 from __future__ import annotations
 
 import re
+import sys
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 
@@ -200,6 +201,10 @@ def set_switch(env: Mapping[str, Any] | None, switch: Switch | str, on: bool) ->
 #: The engine settings whose default Strata sets at every engine start, because the engine's own rule for an unset value is not the default Strata
 #: ships (0.2.17, owner 11-19: the route tail skip is Off by default; engine 0.1.62 has it on by default).  name -> the value an unset setting gets.
 ENGINE_START_DEFAULTS: dict[str, str] = {"STRATA_ROUTE_TAIL_SKIP": "0"}
+# macOS has no thread pinning: the CPU expert pool's default spin makes the workers fight every other process for the cores (RTX 5050 and
+# Ryzen 5 5500, Qwen4 IQ2_XXS: 5 tok/s with three busy processes, 36 with 50 us; no loss on an idle machine).
+if sys.platform == "darwin":
+    ENGINE_START_DEFAULTS["STRATA_POOL_SPIN_US"] = "50"
 
 
 def engine_env_defaults(env: dict[str, Any]) -> dict[str, Any]:

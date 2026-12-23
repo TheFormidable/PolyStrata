@@ -24,6 +24,7 @@ Un solo comando: `tools/macos_intel_app.sh` (variables en su cabecera). App:
 - GPU una vez con 8 GB; catálogo con Qwen4, ajustes, parar, borrar (archivo de prueba): andan.
 - Qwen4-35B AD-Uncensored IQ2_XXS: carga 52 s, chat, agente con aprobación, benchmark 10 tok/s (7 tras tune "work"), contexto 131072.
 - Arreglado: `nvidia-smi` sin NVML y motor marcado como no compatible (sm_120).
-- Aviso cosmético: "No engine for this PC" (solo hay motor de forma q4_lite); el modelo anda.
+- Corregido: el aviso falso "No engine for this PC" (motor solo de forma q4_lite).
+- Corregido: los 10 tok/s venían de la CPU ocupada; la espera activa del pool de expertos competía con otros procesos (5 tok/s con tres procesos; 36 con `STRATA_POOL_SPIN_US=50`, ahora por defecto en macOS). Sin carga: 43-63 tok/s.
 - No hay: generar imágenes, actualizar motor. Sin probar: clics en la ventana, descarga, autotune.
 - `tools/install_app.sh` no se probó (descarga).

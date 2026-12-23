@@ -20,11 +20,10 @@ Un solo comando: `tools/macos_intel_app.sh` (variables en su cabecera). App:
 - Compact/Balanced/Ultra: necesitan `zstandard==0.25.0` en PYENV (está en `terminal/requirements.txt`; `pip install zstandard==0.25.0`). Instalado; las tres llegan hasta la descarga.
 - Qwen3.5-9B sigue en la app anterior (rama `experimental/macos-intel-app`): este Strata no trae strata-poly.
 
-## Cambios hechos desde la nube (sin probar en un Mac)
-- Instalar en cualquier Mac Intel con xnu-nvg: `tools/install_app.sh`.
-- La app trata la NVIDIA como CUDA (antes Metal) y tiene `nvidia-smi` propio sobre NVML (`tools/nvidia_smi_mac.py`).
-
-Probar en el Mac: (1) `tools/install_app.sh` de principio a fin; (2) `~/Library/Application Support/Strata-CUDA*/install/bin/nvidia-smi --query-gpu=name,memory.total,memory.used,power.draw --format=csv,noheader`;
-(3) Hardware y monitor muestran la RTX una sola vez y con VRAM; (4) descargar, cargar, chat, agente con aprobar, benchmark, ajuste, imágenes, parar y borrar (con un modelo de prueba).
-
-No puede funcionar: "Actualizar" el motor (no hay binarios publicados para Intel). En 8 GB, los modelos mayores que la VRAM usan RAM y disco y van más lentos.
+## Probado en el Mac (23-12-2026, RTX 5050)
+- GPU una vez con 8 GB; catálogo con Qwen4, ajustes, parar, borrar (archivo de prueba): andan.
+- Qwen4-35B AD-Uncensored IQ2_XXS: carga 52 s, chat, agente con aprobación, benchmark 10 tok/s (7 tras tune "work"), contexto 131072.
+- Arreglado: `nvidia-smi` sin NVML y motor marcado como no compatible (sm_120).
+- Aviso cosmético: "No engine for this PC" (solo hay motor de forma q4_lite); el modelo anda.
+- No hay: generar imágenes, actualizar motor. Sin probar: clics en la ventana, descarga, autotune.
+- `tools/install_app.sh` no se probó (descarga).

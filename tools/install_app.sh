@@ -1,11 +1,14 @@
 #!/bin/bash
 # Intel Mac + XNU-NVG CUDA, one command on any such Mac: the Strata desktop app, the Qwen4 engine, Python and agent.
 # Needs: git, Node 24, Rust (cargo) and Python 3.10+ on PATH, and a built xnu-nvg checkout (XNU_NVG, ~/xnu-nvg).
+# PREBUILT=<intel-app.tar.gz, file or URL, with <name>.sha256 beside it> (from .github/workflows/intel-app.yml): no Node
+# and no Rust are needed here.
 # No sudo, no model download. Everything goes to DEST (~/Library/Application Support/Strata-CUDA).
 set -euo pipefail
 R=$(cd "$(dirname "$0")/.." && pwd)
 [ "$(uname -s)-$(uname -m)" = Darwin-x86_64 ] || { echo "Intel macOS only" >&2; exit 2; }
-for c in git node npm corepack cargo python3; do command -v $c >/dev/null || { echo "missing $c on PATH" >&2; exit 2; }; done
+need="git python3"; [ -n "${PREBUILT:-}" ] || need="$need node npm corepack cargo"
+for c in $need; do command -v $c >/dev/null || { echo "missing $c on PATH" >&2; exit 2; }; done
 X=${XNU_NVG:-$HOME/xnu-nvg}; D=${DEST:-$HOME/Library/Application Support/Strata-CUDA}
 [ -x "$X/tools/xnvg-cuda" ] || { echo "no xnu-nvg checkout at $X (set XNU_NVG=)" >&2; exit 2; }
 export XNU_NVG_VENDOR_ROOT=${XNU_NVG_VENDOR_ROOT:-$X/vendor-local}
@@ -15,6 +18,17 @@ mkdir -p "$D"
 [ -x "$D/venv/bin/python" ] || python3 -m venv "$D/venv"
 "$D/venv/bin/pip" install -q -r "$R/terminal/requirements.txt" zstandard==0.25.0
 A=$R/app/desktop
+if [ -n "${PREBUILT:-}" ]; then
+T=$D/prebuilt; rm -rf "$T"; mkdir -p "$T"
+for x in "" .sha256; do
+  case $PREBUILT in http*) curl -fL --retry 5 -sS -o "$T/intel-app.tar.gz$x" "$PREBUILT$x" ;; *) cp "$PREBUILT$x" "$T/intel-app.tar.gz$x" ;; esac
+done
+[ "$(shasum -a 256 "$T/intel-app.tar.gz" | cut -d' ' -f1)" = "$(cut -d' ' -f1 "$T/intel-app.tar.gz.sha256")" ] || { echo "SHA-256 mismatch" >&2; exit 1; }
+tar -xzf "$T/intel-app.tar.gz" -C "$T"
+APPOUT=$D/Strata.app; rm -rf "$APPOUT"; mv "$T/Strata.app" "$APPOUT"
+rm -rf "$D/harness-staged"; mkdir -p "$D"; mv "$T/harness" "$D/harness-staged"
+S=$D/harness-staged
+else
 mkdir -p "$A/src-tauri/resources/node" "$A/src-tauri/resources/harness"
 cp "$(command -v node)" "$A/src-tauri/resources/node/node"
 (cd "$R/app/host" && npm ci)
@@ -28,6 +42,7 @@ if [ ! -d "$S" ]; then
   git -C "$H" checkout -q $HC
   (cd "$H" && corepack pnpm install --frozen-lockfile && corepack pnpm run build:artifacts)
   STRATA_HARNESS_COMMIT=$HC node "$A/scripts/stage-harness.mjs" --src "$H" --out "$S"
+fi
 fi
 PYENV=$D/venv HARNESS=$S INSTALL=$D/install APP=$APPOUT "$A/scripts/stage-macos-intel.sh"
 echo "open \"$APPOUT\""

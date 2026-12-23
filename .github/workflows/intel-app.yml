@@ -1,0 +1,35 @@
+# The desktop app for Intel Macs, built once so installing it needs no Node or Rust (tools/install_app.sh PREBUILT=).
+name: intel-app
+on:
+  workflow_dispatch:
+  push:
+    branches: [experimental/macos-intel-strata]
+    paths: [app/**, .github/workflows/intel-app.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: 24}
+      - run: |
+          set -euxo pipefail
+          A=app/desktop; HC=571902028a75c64c1d767f4ae5fd099485f0ddf0
+          mkdir -p $A/src-tauri/resources/node $A/src-tauri/resources/harness
+          cp "$(command -v node)" $A/src-tauri/resources/node/node
+          (cd app/host && npm ci)
+          (cd $A && npm ci && npm run build:ui && npx --no-install tauri build --bundles app)
+          git clone https://github.com/deepseek-ai/deepseek-harness "$RUNNER_TEMP/h"
+          git -C "$RUNNER_TEMP/h" checkout -q $HC
+          (cd "$RUNNER_TEMP/h" && corepack enable && corepack pnpm install --frozen-lockfile && corepack pnpm run build:artifacts)
+          STRATA_HARNESS_COMMIT=$HC node $A/scripts/stage-harness.mjs --src "$RUNNER_TEMP/h" --out out/harness
+          cp -R $A/src-tauri/target/release/bundle/macos/Strata.app out/
+          tar -czf intel-app.tar.gz -C out Strata.app harness
+          shasum -a 256 intel-app.tar.gz > intel-app.tar.gz.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: intel-app
+          path: intel-app.tar.gz*

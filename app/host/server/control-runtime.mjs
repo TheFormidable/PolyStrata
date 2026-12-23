@@ -20,6 +20,12 @@ import { homedir } from 'node:os';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PASSIVE_ENGINE_STATUS_MS = 45_000;
 
+/** A PC with only a model-shape engine (no generic package at all) has an engine: not "No engine for this PC". */
+export function withShapeEngine(report) {
+  const shape = !report.usable && !report.installed?.length && !report.problems?.length && report.shapes?.find(s => s.usable);
+  return shape ? { ...report, usable: true, notice: null, engine: { version: shape.version, platform: report.platform, backend: shape.backend } } : report;
+}
+
 export function bundledPython(dir, platform = process.platform) {
   return platform === 'win32' ? join(dir, 'python', 'python.exe') : join(dir, 'python', 'bin', 'python3');
 }
@@ -366,7 +372,7 @@ export function createControl({ control = findControl(), env = process.env, run 
     async engine({ backend = null, passive = false } = {}) {
       const read = async () => {
         const result = await call(['components', 'engine', '--output', 'json', ...(backend ? ['--backend', backend] : [])], { timeoutMs: 30_000 });
-        if (result.json) return result.json;                  // exit 5 still carries the report and the notice
+        if (result.json) return withShapeEngine(result.json);  // exit 5 still carries the report and the notice
         throw failure(result, 'The engine check failed.');
       };
       if (!passive || backend) {

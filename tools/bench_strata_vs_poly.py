@@ -183,13 +183,17 @@ lock, mine = W / ".gpu-lock", f"bench-qwen4-{os.getpid()}"
 if a.mock:
     cfg = {"poly": (POLY, {}), "strata": (STRATA, {})}
 else:
-    if busy():
-        fail("something is using the card, close it first:\n" + busy())
-    cfg = configs()
-    try:
-        lock.mkdir()
-    except FileExistsError:
-        fail("GPU lock held by " + (lock / "owner").read_text().strip() if (lock / "owner").exists() else "GPU lock held")
+    cfg = configs()                                            # fails here while the model is not downloaded and prepared
+    while True:                                                # wait for the app, engines and games to be gone; nothing is killed
+        who = busy()
+        if not who:
+            try:
+                lock.mkdir()
+                break
+            except FileExistsError:
+                who = "GPU lock: " + (lock / "owner").read_text().strip() if (lock / "owner").exists() else "GPU lock held"
+        print("bench: waiting, the card is in use:\n" + who, flush=True)
+        time.sleep(30)
     (lock / "owner").write_text(mine + "\n")
 start = time.strftime("%Y-%m-%d %H:%M:%S")
 try:

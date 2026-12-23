@@ -16,14 +16,14 @@ export XNU_NVG_VENDOR_ROOT=${XNU_NVG_VENDOR_ROOT:-$X/vendor-local}
 mkdir -p "$D"
 # The published engine when there is one (ENGINES=none compiles), checked against the release's SHA256SUMS.
 E=${ENGINES:-https://github.com/TheFormidable/xnu-nvg/releases/download/motores-0.1}; N=strata; T=$D/engine
-mkdir -p "$T"
+mkdir -p "$T/run"
 if [ "$E" != none ] && curl -fL --retry 3 -sS -o "$T/SHA256SUMS" "$E/SHA256SUMS" && curl -fL --retry 3 -sS -o "$T/$N.tar.gz" "$E/$N-macos-x86_64.tar.gz"; then
   want=$(awk -v f="$N-macos-x86_64.tar.gz" '{sub(/^\*/,"",$2)} $2==f{print $1}' "$T/SHA256SUMS")
   [ -n "$want" ] && [ "$(shasum -a 256 "$T/$N.tar.gz" | cut -d' ' -f1)" = "$want" ] || { echo "SHA-256 mismatch: $N" >&2; exit 1; }
   rm -rf "$T/$N"; tar -xzf "$T/$N.tar.gz" -C "$T"
   ln -sfn "$X/build" "$T/$N/cuda"   # the CUDA libraries are not redistributed: xnvg-cuda setup makes them
-  printf '#!/bin/sh\nexec "%s" "$@"\n' "$T/$N/bin/$N" > "$T/$N-run"; chmod +x "$T/$N-run"
-  export ENGINE=$T/$N-run
+  printf '#!/bin/sh\nexec "%s" "$@"\n' "$T/$N/bin/$N" > "$T/run/$N"; chmod +x "$T/run/$N"
+  export ENGINE=$T/run/$N   # same file name as the engine: the app tells engines apart by it
 else
   echo "no published engine at $E: compiling" >&2
   "$R/tools/macos_cuda_build.sh"
@@ -32,7 +32,7 @@ fi
 "$D/venv/bin/pip" install -q -r "$R/terminal/requirements.txt" zstandard==0.25.0
 A=$R/app/desktop
 if [ -n "${PREBUILT:-}" ]; then
-T=$D/prebuilt; rm -rf "$T"; mkdir -p "$T"
+T=$D/prebuilt; rm -rf "$T"; mkdir -p "$T/run"
 for x in "" .sha256; do
   case $PREBUILT in http*) curl -fL --retry 5 -sS -o "$T/intel-app.tar.gz$x" "$PREBUILT$x" ;; *) cp "$PREBUILT$x" "$T/intel-app.tar.gz$x" ;; esac
 done

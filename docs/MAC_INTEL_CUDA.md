@@ -228,3 +228,9 @@ Left for a GPU test window: `ctest -L gpu`, tiny-model inference without any var
 - No CUDA API stubs are used to claim support.
 - No full-engine build or inference success is claimed until it has been run on the target Mac.
 - Keep proprietary NVIDIA headers/libraries in the XNU-NVG local toolchain; do not vendor them into PolyStrata.
+
+## Strata original (app 0.2.39, Qwen4-35B-A3B)
+
+Rama `experimental/macos-intel-strata`: un comando, `tools/macos_intel_app.sh`; cambios y fallos resueltos en
+`app/desktop/MAC_INTEL.md` de esa rama. El motor es `engine/` con `-DSTRATA_GEOMETRY=q4_lite` y esta misma
+receta CUDA; solo hizo falta quitar `linux/mman.h` de `pinned.cu`.

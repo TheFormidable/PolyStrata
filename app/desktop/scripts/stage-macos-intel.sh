@@ -1,12 +1,13 @@
 #!/bin/bash
 # Intel Mac + XNU-NVG CUDA: give a built Strata.app its Control, the DeepSeek Harness and the engine of Qwen4-35B-A3B
-# (shape q4_lite), built here with tools/macos_cuda_build.sh. No model is downloaded. Not portable: Control's python is
-# $PYENV and the install folder is app/desktop/intel-install. Run after `tauri build --bundles app`.
+# (shape q4_lite), built here with tools/macos_cuda_build.sh. No model is downloaded. Paths: PYENV (venv for Control),
+# HARNESS (staged DeepSeek Harness), INSTALL, APP; tools/install_app.sh sets them on another Mac.
+# Run after `tauri build --bundles app`.
 set -euo pipefail
 R=$(cd "$(dirname "$0")/../../.." && pwd)
 PYENV=${PYENV:-$R/../wt-polycuda/terminal/.venv}
 HARNESS=${HARNESS:-$R/../wt-app/app/desktop/intel-install/components/harness}
-APP=$R/app/desktop/src-tauri/target/release/bundle/macos/Strata.app
+APP=${APP:-$R/app/desktop/src-tauri/target/release/bundle/macos/Strata.app}
 B=$R/engine/build-cuda/strata; PY=$PYENV/bin/python
 for f in "$APP" "$B" "$PY" "$HARNESS"; do [ -e "$f" ] || { echo "missing $f" >&2; exit 2; }; done
 C=$APP/Contents/Resources/control
@@ -16,8 +17,8 @@ find "$C" -name __pycache__ -type d -prune -exec rm -rf {} +
 printf '#!/bin/sh\nexec "%s" "$@"\n' "$PY" > "$C/python/bin/python3"; chmod +x "$C/python/bin/python3"
 V=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$R/app/desktop/src-tauri/tauri.conf.json" | head -1)
 printf '{"component":"control","version":"%s","target":"darwin-x64"}\n' "$V" > "$C/BUNDLE.json"
-I=$R/app/desktop/intel-install; K=$I/components; mkdir -p "$K"
-[ -d "$K/harness" ] || cp -Rc "$HARNESS" "$K/harness"
+I=${INSTALL:-$R/app/desktop/intel-install}; K=$I/components; mkdir -p "$K"
+[ -d "$K/harness" ] || cp -R "$HARNESS" "$K/harness"
 G=$K/shapes/q4_lite/engine/local-cuda; rm -rf "$G"; mkdir -p "$G"; cp "$B" "$G/strata"
 EV=$(sed -n 's/^project(strata VERSION \([0-9.]*\).*/\1/p' "$R/engine/CMakeLists.txt")
 "$PY" - "$K" "$G" "$EV" <<'PY'

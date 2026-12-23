@@ -118,6 +118,8 @@ def home() -> Path:
 
 
 WIN = os.name == "nt"
+# Apple Silicon Mac (the Metal engine). An Intel Mac with XNU-NVG runs the NVIDIA (CUDA) paths.
+METAL_MAC = sys.platform == "darwin" and __import__("platform").machine() != "x86_64"
 # #214: every Hugging Face file comes from a fixed commit of its repository (the `sha` of
 # https://huggingface.co/api/models/<repo> when this was pinned), so a checkout installs the same files on any
 # day.  Every file has a fixed size and SHA-256 too (REPO_PINS); a revision the repository no longer has stops the
@@ -1959,6 +1961,9 @@ def cpu_info():
             n = (out(["powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_Processor).Name"]) or "").strip()
         name = n or name
         avx512 = bool(pf(41)) and _cpuid_avx512_full()
+    elif sys.platform == "darwin":                  # an Intel Mac has no /proc/cpuinfo
+        name = out(["sysctl", "-n", "machdep.cpu.brand_string"]).strip() or name
+        avx2 = "AVX2" in out(["sysctl", "-n", "machdep.cpu.leaf7_features"]).split()
     else:
         try:
             txt = open("/proc/cpuinfo").read()
@@ -2096,9 +2101,30 @@ def _cpuid_avx2() -> bool:
         return False
 
 
+def mac_nvidia_gpus():
+    """Intel Mac with XNU-NVG: no nvidia-smi, so read the cards from system_profiler. compute_cap and driver are not
+    reported there: STRATA_MAC_CUDA_ARCH / STRATA_MAC_NVIDIA_DRIVER (defaults: RTX 50 series, 620.85.02)."""
+    try:
+        cards = json.loads(out(["system_profiler", "-json", "SPDisplaysDataType"])).get("SPDisplaysDataType", [])
+    except ValueError:
+        return []
+    found = []
+    for c in cards:
+        name = str(c.get("sppci_model") or c.get("_name") or "")
+        mem = str(c.get("spdisplays_vram") or c.get("_spdisplays_vram") or "").split()
+        if "NVIDIA" not in name or len(mem) < 2 or not mem[0].isdigit():
+            continue
+        found.append({"index": len(found), "name": name, "vram_gb": float(mem[0]) / (1 if mem[1] == "GB" else 1024),
+                      "arch": os.environ.get("STRATA_MAC_CUDA_ARCH", "120" if "RTX 50" in name else ""),
+                      "driver": os.environ.get("STRATA_MAC_NVIDIA_DRIVER", "620.85.02")})
+    return found
+
+
 def gpus():
     """Every NVIDIA GPU, numbered as nvidia-smi numbers them (by PCI bus, the order the engine is told to use).
     Queries memory.free alongside memory.total (#6662) while tolerating 5-column test stubs."""
+    if sys.platform == "darwin":
+        return mac_nvidia_gpus()
     s = out(["nvidia-smi", "--query-gpu=index,name,memory.total,compute_cap,driver_version,memory.free",
              "--format=csv,noheader,nounits"])
     found = []
@@ -10729,7 +10755,7 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
         cfg_cmd += ["-DSTRATA_BUILD_INKLING=ON", "-DSTRATA_BUILD_HY4=OFF", "-DSTRATA_BUILD_TESTS=OFF"]
         if hip:
             cfg_cmd += ["-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF"]
-        elif sys.platform == "darwin":
+        elif METAL_MAC:
             cfg_cmd += ["-DSTRATA_ENABLE_METAL=ON", "-DSTRATA_ENABLE_CUDA=OFF"]
         else:
             cfg_cmd += ["-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF", *shape_engine_cuda_defs(gpu, cuda_tk, yes)]
@@ -10750,7 +10776,7 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
     shutil.copy2(built, dst)
     if not WIN:
         dst.chmod(dst.stat().st_mode | 0o755)
-    meta = {"version": "local", "backend": "hip" if hip else ("metal" if sys.platform == "darwin" else "cuda"),
+    meta = {"version": "local", "backend": "hip" if hip else ("metal" if METAL_MAC else "cuda"),
             "source": "local", "shape": shape, "entrypoint": exe_name}
     (out_dir / "BUILD.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     ok(f"built {target} locally: {dst}")
@@ -11787,7 +11813,7 @@ def ling32_engine_args(a, vram_gib, ram_gib, unified, ctx, vision: bool = False,
 
 def ling32_backend(a, hip, amd) -> str:
     """The engine backend of this install: "metal" on a Mac, "hip" when the AMD cards were chosen (not merely present: a PC with an NVIDIA card and an AMD integrated GPU runs CUDA unless asked otherwise), "sycl" when Intel was asked for (no engine), else "cuda"."""
-    return ling32_family.backend_of(hip=bool(hip), darwin=sys.platform == "darwin", sycl=getattr(a, "backend", None) == "sycl")
+    return ling32_family.backend_of(hip=bool(hip), darwin=METAL_MAC, sycl=getattr(a, "backend", None) == "sycl")
 
 
 def ling32_intel_cards(platform: str | None = None) -> list[dict]:
@@ -13698,7 +13724,7 @@ def qwen4_backend(a, hip) -> str:
     """The engine backend of this computer: "sycl" when requested for Intel Arc, "metal" on a Mac, "hip" with an AMD card, else "cuda"."""
     if getattr(a, "backend", None) == "sycl":
         return "sycl"
-    return "metal" if sys.platform == "darwin" else "hip" if hip else "cuda"
+    return "metal" if METAL_MAC else "hip" if hip else "cuda"
 
 
 def qwen4_optional(a, name: str, folder: Path, own: bool, model: Path | None, extra_dirs=(), what: str = "") -> Path | None:
@@ -14906,7 +14932,7 @@ def install_hy4_flash(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
         cfg["layer_split"] = "auto"
     if hip:
         cfg["backend"] = "hip"
-    elif sys.platform == "darwin":
+    elif METAL_MAC:
         cfg["backend"] = "metal"
     elif getattr(a, "backend", None) == "sycl":
         cfg["backend"] = "sycl"
@@ -14974,7 +15000,7 @@ def install_hy4_flash_gguf(a, family, model, gpu, hip, amd, cuda_tk, multi, port
     say(f"  {fam['title']} - {model} (GGUF): {build['about']}")
     ok(f"model: {fam['title']} {model} (GGUF)")
     say(f"  Its license: {fam['license']}  (the GGUF files: {hy4_gguf.LICENSE_URL})")
-    if hip or amd or sys.platform == "darwin" or getattr(a, "backend", None) == "sycl" or not gpu or not float(gpu.get("vram_gb") or 0):
+    if hip or amd or METAL_MAC or getattr(a, "backend", None) == "sycl" or not gpu or not float(gpu.get("vram_gb") or 0):
         fail(hy4_gguf.ENGINE_NOTE + " This computer has no usable NVIDIA GPU.", "pick another model, or use a computer with an NVIDIA card")
     if len(multi) >= 2 or (getattr(a, "gpus", None) and len(str(a.gpus).split(",")) > 1):
         warn("Hy4-Flash GGUF uses one card: the first one is used")
@@ -15176,7 +15202,7 @@ def inkling_picture_reader(asked, gpu, backend, ink_gpus=None) -> str | None:
     machine whose GPU shares the RAM (Strix Halo, DGX Spark) that is the shared pool, so those read on the GPU.  Prints the plain-words lines."""
     from strata_control import vision_reader as VR
     main = (ink_gpus[0] if ink_gpus else gpu) or {}
-    mac = backend == "metal" or sys.platform == "darwin"
+    mac = backend == "metal" or METAL_MAC
     make = "intel" if backend == "sycl" else ""
     vram = float(main.get("vram_gb") or 0.0) or float(main.get("unified_gb") or 0.0)
     mode = VR.inkling_reader(asked, vram, make, mac=mac)
@@ -15477,7 +15503,7 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     vision = a.vision not in ("no", "none")
     want_ctx = a.context or inkling_family.DEFAULT_CONTEXT
     plan_extra = inkling_plan_extra(gpu) if not unified else {}
-    plan_extra["backend"] = "hip" if hip else ("sycl" if getattr(a, "backend", None) == "sycl" else ("metal" if sys.platform == "darwin" else "cuda"))
+    plan_extra["backend"] = "hip" if hip else ("sycl" if getattr(a, "backend", None) == "sycl" else ("metal" if METAL_MAC else "cuda"))
     rec = inkling_fit.recommend(vram_gib, ram_gib, unified, want_ctx, vision, igpu=igpu, arch=arch, **plan_extra)
     if not a.context:       # no context named: 128K, or the largest size of the bucket list that fits this machine's memory (owner, 2026-12-02)
         dc = inkling_fit.default_context(rec["build"], vram_gib, ram_gib, bool(rec.get("unified", unified)), vision=vision, **plan_extra)
@@ -15616,7 +15642,7 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
         ok(f"tokenizer: {tokdir}")
 
     step(7, "writing the start script")
-    ink_backend = "hip" if hip else ("metal" if sys.platform == "darwin" else ("sycl" if getattr(a, "backend", None) == "sycl" else "cuda"))
+    ink_backend = "hip" if hip else ("metal" if METAL_MAC else ("sycl" if getattr(a, "backend", None) == "sycl" else "cuda"))
     # Drafting is DFlash 2 and nothing else, and needs its file beside the model (no file = no drafter). It follows a measured probe at the first start of this placement
     # ("auto", inkling_probe.py) unless the person asked (--drafter dflash2 / off). A slightly different answer is accepted, a loss in speed is not (owner, 11-23).
     drafting_mode = "off" if (not want_drafter or sidecar is None) else (
@@ -15661,7 +15687,7 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
         cfg["layer_split"] = "auto"
     if hip:
         cfg["backend"] = "hip"
-    elif sys.platform == "darwin":
+    elif METAL_MAC:
         cfg["backend"] = "metal"
     elif a.backend == "sycl":
         cfg["backend"] = "sycl"
@@ -16271,7 +16297,7 @@ def install_dsv41(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     say(f"  {fam['title']} - {fam['by']}: {fam['about']}")
     ok(f"model: {fam['title']}")
     say(f"  Its license: {fam['license']}")
-    backend = dsv41_family.backend_of(hip=bool(hip), darwin=sys.platform == "darwin", sycl=getattr(a, "backend", None) == "sycl")
+    backend = dsv41_family.backend_of(hip=bool(hip), darwin=METAL_MAC, sycl=getattr(a, "backend", None) == "sycl")
     if not dsv41_family.backend_shipped(backend):
         fail(dsv41_family.not_shipped_words(backend), "choose another model or a supported GPU backend")
     g = gpu or {}
@@ -16469,7 +16495,7 @@ def install_glimmer(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted
     say(f"  {fam['title']} - {fam['by']}: {fam['about']}")
     ok(f"model: {fam['title']}")
     say(f"  Its license: {fam['license']}")
-    backend = glimmer_family.backend_of(hip=bool(hip), darwin=sys.platform == "darwin", sycl=getattr(a, "backend", None) == "sycl")
+    backend = glimmer_family.backend_of(hip=bool(hip), darwin=METAL_MAC, sycl=getattr(a, "backend", None) == "sycl")
     if not glimmer_family.backend_shipped(backend):
         fail(glimmer_family.not_shipped_words(backend), "choose another model or an NVIDIA CUDA PC")
     g = gpu or {}
@@ -16824,7 +16850,7 @@ def nemochonk_tokenizer_files(a, folder: Path, own: bool) -> Path | None:
 
 
 def nemochonk_backend(a, hip, amd) -> str:
-    return nemochonk_family.backend_of(hip=bool(hip), darwin=sys.platform == "darwin", sycl=getattr(a, "backend", None) == "sycl")
+    return nemochonk_family.backend_of(hip=bool(hip), darwin=METAL_MAC, sycl=getattr(a, "backend", None) == "sycl")
 
 
 def nemochonk_kv(a) -> str:
@@ -17199,7 +17225,7 @@ def main() -> int:
     _q4_ask = _peek("--family") in QWEN4_FAMILIES or bool(_peek("--model") and model_alias(_peek("--model")) in qwen4_family.BUILDS)      # (UD-Q4_K_XL alone is Unsloth's Flash-Next size: the fourth Qwen4 build needs --family)
     _ink_ask = _ink_ask or _q4_ask                    # Qwen4-35B-A3B goes on below like Inkling-2-Mini (its own Mac path, mac_qwen4_setup)
     _ling_ask = _ling_ask or _nemo_ask                  # NemoChonk-Nano-95B-A7B goes on below like Ling-3.2-Air (its own Mac path, mac_nemochonk_setup)
-    if sys.platform == "darwin" and not CONTROL and not _hy4_ask and not _ink_ask and not _ling_ask:       # a Mac: metal/setup_mac.py (the Metal engine); the app (Control mode), Hy4-Flash and Inkling-2-Mini go on below.
+    if METAL_MAC and not CONTROL and not _hy4_ask and not _ink_ask and not _ling_ask:       # a Mac: metal/setup_mac.py (the Metal engine); the app (Control mode), Hy4-Flash and Inkling-2-Mini go on below.
         return mac_setup(sys.argv[1:])                 # (after the retired names above, so a Mac gets the same sentence and exit 2, M1 11-16)
     if (_peek("--family") and _peek("--family") not in {**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES, **GLIMMER_FAMILIES, **DSV41_FAMILIES}) \
             or (_peek("--model") and not _peek("--family") and model_alias(_peek("--model")) not in MODELS
@@ -17474,7 +17500,7 @@ def main() -> int:
         return prepare_pack_only(a)
     if a.inspect:                                      # headers only: nothing is installed
         sys.exit(subprocess.run([sys.executable, str(ROOT / "tools" / "strata_inspect.py"), *a.inspect[:2]]).returncode)
-    if sys.platform == "darwin":
+    if METAL_MAC:
         if a.family in HY4_FAMILIES or (not a.family and a.model in HY4_FAMILIES["hy4-flash"]["models"]):
             return mac_hy4_setup(a)
         if a.family in INKLING_FAMILIES or (not a.family and a.model in sizes_of_family(INKLING_FAMILIES["inkling-2-mini"])):

@@ -148,15 +148,17 @@ async function detectGpus(platform, totalGb) {
           const name = g.sppci_model ?? g._name ?? 'Apple GPU';
           if (!name || /display/i.test(name)) return;
           const cores = Number(g.sppci_cores) || 0;
+          // Intel Mac + XNU-NVG: the NVIDIA card runs CUDA, not Metal (terminal/setup.py mac_nvidia_gpus).
+          const cuda = process.arch === 'x64' && /nvidia/i.test(name);
           gpus.push({
-            id: `metal:${i}`,
+            id: cuda ? `cuda:${i}` : `metal:${i}`,
             index: i,
-            vendor: /apple/i.test(name) ? 'apple' : /amd|radeon/i.test(name) ? 'amd' : /intel/i.test(name) ? 'intel' : 'unknown',
+            vendor: cuda ? 'nvidia' : /apple/i.test(name) ? 'apple' : /amd|radeon/i.test(name) ? 'amd' : /intel/i.test(name) ? 'intel' : 'unknown',
             name: cores ? `${name} (${cores}-core GPU)` : name,
             // Apple silicon shares system memory; Metal's default wired limit is ~75%.
             vramGb: /apple/i.test(name)&&process.arch==='arm64' ? round(totalGb * 0.75, 1) : (Number.parseFloat(String(g.sppci_vram??g.spdisplays_vram??'')) || 0) * (/MB/i.test(String(g.sppci_vram??g.spdisplays_vram??''))?1/1024:1),
             unified: /apple/i.test(name)&&process.arch==='arm64',
-            backend: 'metal',
+            backend: cuda ? 'cuda' : 'metal',
           });
         });
       } catch {

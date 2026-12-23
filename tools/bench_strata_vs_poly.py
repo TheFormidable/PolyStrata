@@ -12,7 +12,7 @@ W = pathlib.Path(os.environ.get("NVG_WORK", pathlib.Path.home() / "xnu-nvg-work"
 POLY, STRATA = W / "wt-polycuda", W / "wt-strata"
 PY = POLY / "terminal/.venv/bin/python"
 NVML = os.environ.get("NVG_NVML", str(pathlib.Path.home() / "xnu-nvg/build/libnvg_nvml.dylib"))
-BUILD = "UD-Q4_K_XL"
+BUILD = os.environ.get("QWEN4_BUILD", "GSQ-RCO-IQ2_S")
 SHARD = f"Qwen4-35B-A3B-{BUILD}-00001-of-00002.gguf"
 
 ap = argparse.ArgumentParser()
@@ -39,10 +39,11 @@ def busy():
 
 def strata_config():
     """The run config the Strata app wrote for this build."""
-    found = [p for p in glob.glob(str(STRATA / "app/desktop/intel-install/strata-*.json")) if "qwen4" in p.lower() and BUILD.lower() in p.lower()]
-    if not found:
-        fail(f"Strata has no run config for Qwen4 {BUILD}: download it in the Strata app first")
-    return json.loads(pathlib.Path(found[0]).read_text())
+    for p in sorted(glob.glob(str(STRATA / "app/desktop/intel-install/strata-*.json")), key=os.path.getmtime, reverse=True):
+        text = pathlib.Path(p).read_text()
+        if "qwen4" in (p + text).lower() and BUILD.lower() in (p + text).lower():
+            return json.loads(text)
+    fail(f"Strata has no run config for Qwen4 {BUILD}: download it in the Strata app first")
 
 
 def set_arg(args, flag, value=None):
@@ -72,6 +73,10 @@ def configs():
     if not (pack / "tokenizer/vocab.json").exists():
         subprocess.run([str(PY), str(POLY / "terminal/tools/strata_tokenizer.py"), "--gguf", str(shard), "--out", str(pack)], check=True)
     pargs = ["--model", str(shard), "--max-context", str(a.ctx), "--no-draft"]
+    if "--ple-gguf" in s["args"]:                             # the word table Strata downloaded: same bytes PolyStrata
+        pargs += ["--ple-gguf", s["args"][s["args"].index("--ple-gguf") + 1]]     # pins as ngram-Q8_0, under another name
+    elif not shard.with_name(SHARD.replace("00001-of", "00002-of")).is_file():
+        fail("no PLE table: neither --ple-gguf in Strata's config nor shard 2 beside shard 1")
     profile = POLY / "terminal/data/expert-profile-qwen4.txt"
     if profile.is_file():
         pargs += ["--expert-profile", str(profile)]

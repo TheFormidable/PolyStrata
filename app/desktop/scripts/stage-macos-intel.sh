@@ -24,6 +24,22 @@ json.dump({"exe": exe, "cwd": i, "tokenizer": i + "/qwen3.5-9b/tokenizer", "arch
            "args": ["--model", model, "--max-context", "16384", "--prompt-batch", "32", "--threads", "6", "--no-draft"]},
           open(i + "/strata-qwen35.json", "w"), indent=1)
 PY
+# Qwen4-35B-A3B downloaded by the other Strata app: a second run config on the same files (nothing is copied).
+Q=${QWEN4_DIR:-$HOME/Documents/Strata/Models/qwen4-35b-a3b}
+S1=$Q/Qwen4-35B-A3B-Uncensored-AD-IQ2_XXS-00001-of-00002.gguf; S2=$Q/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf
+if [ -f "$S1" ] && [ -f "$S2" ]; then
+# Hard links, shard 2 under shard 1's name: no extra disk, and deleting the model here leaves Strata's copy.
+H=$I/qwen4-35b-a3b; mkdir -p "$H"; N=$H/Qwen4-35B-A3B-Uncensored-AD-IQ2_XXS
+ln -f "$S1" "$N-00001-of-00002.gguf"; ln -f "$S2" "$N-00002-of-00002.gguf"; S1=$N-00001-of-00002.gguf; S2=$N-00002-of-00002.gguf
+"$PY" "$POLY/terminal/tools/strata_tokenizer.py" --gguf "$S1" --out "$H" >/dev/null
+"$PY" - "$I" "$B" "$S1" "$S2" "$POLY/terminal/data/expert-profile-qwen4.txt" <<'PY'
+import json, sys
+i, exe, s1, s2, profile = sys.argv[1:]
+json.dump({"exe": exe, "cwd": i, "tokenizer": i + "/qwen4-35b-a3b/tokenizer", "arch": "qwen4exp", "model_name": "qwen4-35b-a3b-ad-uncensored-iq2_xxs", "backend": "cuda",
+           "args": ["--model", s1, "--expert-profile", profile, "--max-context", "16384", "--kv", "q8_0",
+                    "--vram-reserve-mib", "512", "--no-draft"]}, open(i + "/strata-qwen4-35b-a3b-ad-uncensored-iq2_xxs.json", "w"), indent=1)
+PY
+fi
 # the engine component: our local strata-poly, unsigned and marked local
 K=$I/components; G=$K/engine/local-cuda; rm -rf "$K/engine"; mkdir -p "$G"; cp "$B" "$G/strata-poly"
 "$PY" - "$G" <<'PY'

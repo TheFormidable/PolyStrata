@@ -12,7 +12,7 @@ W = pathlib.Path(os.environ.get("NVG_WORK", pathlib.Path.home() / "xnu-nvg-work"
 POLY, STRATA = W / "wt-polycuda", W / "wt-strata"
 PY = POLY / "terminal/.venv/bin/python"
 NVML = os.environ.get("NVG_NVML", str(pathlib.Path.home() / "xnu-nvg/build/libnvg_nvml.dylib"))
-BUILD = os.environ.get("QWEN4_BUILD", "GSQ-RCO-IQ2_S")
+BUILD = os.environ.get("QWEN4_BUILD", "UD-Q4_K_XL")
 SHARD = f"Qwen4-35B-A3B-{BUILD}-00001-of-00002.gguf"
 
 ap = argparse.ArgumentParser()

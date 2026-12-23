@@ -237,11 +237,9 @@ receta CUDA; solo hizo falta quitar `linux/mman.h` de `pinned.cu`.
 
 ## Strata frente a PolyStrata (Qwen4-35B-A3B, no cabe en 8 GB)
 
-Mismo archivo en los dos: `GSQ-RCO-IQ2_S` (ISTA-DASLab). Se descarga una vez desde la app Strata: parte 1
-(13,4 GB), tabla PLE (21,8 GB) y lector de imágenes (0,9 GB), más unos 16 GB preparados. Las tablas fijadas de
-ambos proyectos dan el mismo sha256 (revisiones distintas del repo, mismo archivo); PolyStrata recibe la tabla
-con `--ple-gguf`. Strata avisa que pide unos 33 GiB entre VRAM y RAM: cierra lo pesado antes. Otra versión:
-`QWEN4_BUILD=UD-Q4_K_XL`.
+Mismo archivo en los dos: `UD-Q4_K_XL` de Unsloth (2 partes, 36 GB, mismos sha256 en ambos instaladores), unos
+39 GB con MTP y lector de imágenes. Se descarga una vez desde la app Strata (que además prepara unos 27 GB).
+También sirve `QWEN4_BUILD=GSQ-RCO-IQ2_S` (tabla PLE aparte, con `--ple-gguf`).
 
     python3 tools/bench_strata_vs_poly.py          # --mock prueba el script sin GPU
 

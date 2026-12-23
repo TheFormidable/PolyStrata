@@ -234,3 +234,12 @@ Left for a GPU test window: `ctest -L gpu`, tiny-model inference without any var
 Rama `experimental/macos-intel-strata`: un comando, `tools/macos_intel_app.sh`; cambios y fallos resueltos en
 `app/desktop/MAC_INTEL.md` de esa rama. El motor es `engine/` con `-DSTRATA_GEOMETRY=q4_lite` y esta misma
 receta CUDA; solo hizo falta quitar `linux/mman.h` de `pinned.cu`.
+
+## Strata frente a PolyStrata (Qwen4-35B-A3B, no cabe en 8 GB)
+
+Mismo archivo en los dos: `UD-Q4_K_XL` de Unsloth (2 partes, 36 GB, mismos sha256 en ambos instaladores). Se
+descarga una vez desde la app Strata (que además prepara unos 27 GB); PolyStrata lee las partes originales.
+
+    python3 tools/bench_strata_vs_poly.py          # --mock prueba el script sin GPU
+
+Contexto 8192, sin drafter, temperatura 0, mismos prompts. Probado solo con `--mock` (la corrida real espera al modelo).

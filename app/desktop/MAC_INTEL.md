@@ -17,5 +17,5 @@ Un solo comando: `tools/macos_intel_app.sh` (variables en su cabecera). App:
 ## Estado (22-12-2026)
 - Catálogo con Qwen4-35B-A3B y plan de instalación: probado. El instalador llega hasta la descarga (red cortada a propósito).
 - Sin probar: descarga real, preparación, carga y chat de Qwen4 (GPU); clics en la ventana; agente en esta app.
-- Compact/Balanced/Ultra: falta el paquete `zstandard==0.25.0` en el Python. Las versiones UD no lo necesitan.
+- Compact/Balanced/Ultra: necesitan `zstandard==0.25.0` en PYENV (está en `terminal/requirements.txt`; `pip install zstandard==0.25.0`). Instalado; las tres llegan hasta la descarga.
 - Qwen3.5-9B sigue en la app anterior (rama `experimental/macos-intel-app`): este Strata no trae strata-poly.

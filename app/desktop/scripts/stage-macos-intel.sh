@@ -8,7 +8,7 @@ R=$(cd "$(dirname "$0")/../../.." && pwd)
 PYENV=${PYENV:-$R/../wt-polycuda/terminal/.venv}
 HARNESS=${HARNESS:-$R/../wt-app/app/desktop/intel-install/components/harness}
 APP=${APP:-$R/app/desktop/src-tauri/target/release/bundle/macos/Strata.app}
-B=$R/engine/build-cuda/strata; PY=$PYENV/bin/python
+B=${ENGINE:-$R/engine/build-cuda/strata}; PY=$PYENV/bin/python
 for f in "$APP" "$B" "$PY" "$HARNESS"; do [ -e "$f" ] || { echo "missing $f" >&2; exit 2; }; done
 C=$APP/Contents/Resources/control
 rm -rf "$C"; mkdir -p "$C/python/bin"

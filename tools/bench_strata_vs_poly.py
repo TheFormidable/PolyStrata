@@ -12,8 +12,8 @@ W = pathlib.Path(os.environ.get("NVG_WORK", pathlib.Path.home() / "xnu-nvg-work"
 POLY, STRATA = W / "wt-polycuda", W / "wt-strata"
 PY = POLY / "terminal/.venv/bin/python"
 NVML = os.environ.get("NVG_NVML", str(pathlib.Path.home() / "xnu-nvg/build/libnvg_nvml.dylib"))
-BUILD = os.environ.get("QWEN4_BUILD", "UD-Q4_K_XL")
-SHARD = f"Qwen4-35B-A3B-{BUILD}-00001-of-00002.gguf"
+BUILD = os.environ.get("QWEN4_BUILD", "AD-Uncensored-IQ2_XXS")
+SHARD = f"Qwen4-35B-A3B-{BUILD.replace('AD-Uncensored-', 'Uncensored-AD-')}-00001-of-00002.gguf"
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--mock", action="store_true")
@@ -41,7 +41,7 @@ def strata_config():
     """The run config the Strata app wrote for this build."""
     for p in sorted(glob.glob(str(STRATA / "app/desktop/intel-install/strata-*.json")), key=os.path.getmtime, reverse=True):
         text = pathlib.Path(p).read_text()
-        if "qwen4" in (p + text).lower() and BUILD.lower() in (p + text).lower():
+        if "qwen4" in (p + text).lower() and (BUILD.lower() in (p + text).lower() or SHARD in text):
             return json.loads(text)
     fail(f"Strata has no run config for Qwen4 {BUILD}: download it in the Strata app first")
 

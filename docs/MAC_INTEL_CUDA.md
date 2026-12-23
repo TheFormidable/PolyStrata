@@ -237,9 +237,10 @@ receta CUDA; solo hizo falta quitar `linux/mman.h` de `pinned.cu`.
 
 ## Strata frente a PolyStrata (Qwen4-35B-A3B, no cabe en 8 GB)
 
-Mismo archivo en los dos: `UD-Q4_K_XL` de Unsloth (2 partes, 36 GB, mismos sha256 en ambos instaladores), unos
-39 GB con MTP y lector de imágenes. Se descarga una vez desde la app Strata (que además prepara unos 27 GB).
-También sirve `QWEN4_BUILD=GSQ-RCO-IQ2_S` (tabla PLE aparte, con `--ple-gguf`).
+Mismo archivo en los dos: `AD-Uncensored-IQ2_XXS` (AtomicChat), parte 1 de 11,6 GB más la tabla PLE IQ4_NL
+de 11,5 GB (la misma parte 2 que `UD-Q4_K_XL`, mismo sha256, no se baja dos veces). PolyStrata no lo lista: lo
+carga con `--model` y `--ple-gguf`. Sus tipos (IQ2_XXS/XS/S, Q4-Q6) están en sus fuentes; carga sin probar.
+Otra versión: `QWEN4_BUILD=UD-Q4_K_XL`.
 
     python3 tools/bench_strata_vs_poly.py          # --mock prueba el script sin GPU
 

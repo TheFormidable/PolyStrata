@@ -1,21 +1,23 @@
 #!/bin/bash
 # Intel Mac + XNU-NVG CUDA: give a built Strata.app its model manager (Control) and one model on our local strata-poly.
-# Everything stays in the checkouts (not portable): Control's python is POLY's terminal/.venv, the run config is in
-# app/desktop/intel-install (STRATA_INSTALL_DIR, set in the app's Info.plist). Run after `tauri build --bundles app`.
+# Paths: POLY (checkout of experimental/macos-intel-cuda), PYENV (venv for Control), INSTALL (run configs, engine,
+# harness; STRATA_INSTALL_DIR in the app's Info.plist), APP. tools/install_app.sh sets them all for another Mac.
+# Without a model file the app is staged with no Qwen3.5 entry. Run after `tauri build --bundles app`.
 set -euo pipefail
 R=$(cd "$(dirname "$0")/../../.." && pwd)
 POLY=${POLY:-$R/../wt-polycuda}
 M=${1:-$HOME/Downloads/Qwen3.5-9B-Q4_K_M.gguf}
-APP=$R/app/desktop/src-tauri/target/release/bundle/macos/Strata.app
-B=$POLY/engine/build-cuda/strata-poly; PY=$POLY/terminal/.venv/bin/python
-for f in "$APP" "$B" "$PY" "$M"; do [ -e "$f" ] || { echo "missing $f" >&2; exit 2; }; done
+APP=${APP:-$R/app/desktop/src-tauri/target/release/bundle/macos/Strata.app}
+B=$POLY/engine/build-cuda/strata-poly; PY=${PYENV:-$POLY/terminal/.venv}/bin/python
+for f in "$APP" "$B" "$PY"; do [ -e "$f" ] || { echo "missing $f" >&2; exit 2; }; done
 C=$APP/Contents/Resources/control
 rm -rf "$C"; mkdir -p "$C/python/bin"
 for d in strata.py setup.py strata_cli strata_control serve tools data; do cp -R "$POLY/terminal/$d" "$C/$d"; done
 find "$C" -name __pycache__ -type d -prune -exec rm -rf {} +
 printf '#!/bin/sh\nexec "%s" "$@"\n' "$PY" > "$C/python/bin/python3"; chmod +x "$C/python/bin/python3"
 printf '{"component":"control","version":"0.2.20","target":"darwin-x64"}\n' > "$C/BUNDLE.json"
-I=$R/app/desktop/intel-install; mkdir -p "$I"
+I=${INSTALL:-$R/app/desktop/intel-install}; mkdir -p "$I"
+if [ -f "$M" ]; then
 "$PY" "$POLY/terminal/tools/strata_tokenizer.py" --gguf "$M" --out "$I/qwen3.5-9b" >/dev/null
 "$PY" - "$I" "$B" "$M" <<'PY'
 import json, sys
@@ -24,6 +26,7 @@ json.dump({"exe": exe, "cwd": i, "tokenizer": i + "/qwen3.5-9b/tokenizer", "arch
            "args": ["--model", model, "--max-context", "16384", "--prompt-batch", "32", "--threads", "6", "--no-draft"]},
           open(i + "/strata-qwen35.json", "w"), indent=1)
 PY
+fi
 # Qwen4-35B-A3B downloaded by the other Strata app: a second run config on the same files (nothing is copied).
 Q=${QWEN4_DIR:-$HOME/Documents/Strata/Models/qwen4-35b-a3b}
 S1=$Q/Qwen4-35B-A3B-Uncensored-AD-IQ2_XXS-00001-of-00002.gguf; S2=$Q/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf

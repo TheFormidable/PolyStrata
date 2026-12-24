@@ -32,6 +32,16 @@ int qsa_a10_pick_splits_seqs(int rows, int n_head, int n_kv, int dim,
 /// otherwise 0 (off), 1 (auto default target = 16), or an explicit target split count in [2, 64].
 int metal_qsa_seqs_split_boost() noexcept;
 
+/// Opt-in Apple10 2-segment Q8_0 KV Copy-on-Write multi-sequence QSA attend toggle
+/// (STRATA_METAL_QSA_A10_COW, default OFF / 0; requires metal_qsa_a10_fast_enabled()).
+bool metal_qsa_a10_cow_enabled() noexcept;
+void metal_qsa_a10_cow_set_override(int v) noexcept;
+
+/// Vectorized 0-TGSM 0-barrier NVFP4-G16 QSA decode attend toggle
+/// (STRATA_METAL_QSA_NVFP4_FAST: 0 = off, 1 = on, unset = autotune && verified Apple9 tier [apple9-m4-16g, apple9-m3-24g]).
+bool metal_qsa_nvfp4_fast_enabled() noexcept;
+void metal_qsa_nvfp4_fast_set_override(int v) noexcept;
+
 /// Opt-in gated single-sequence QSA attend (supports out_f32, out_xh, q8_out, q8_out+out_f32, out_xh+out_f32).
 /// Returns true iff launched; false to fall back safely to existing paths.
 bool q4_qsa_a10_attend(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
@@ -40,13 +50,33 @@ bool q4_qsa_a10_attend(const float* q, const uint16_t* keys, const uint16_t* val
                        float* part_buf, size_t part_floats,
                        int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
 
+/// Opt-in gated single-sequence NVFP4-G16 QSA attend (supports out_f32, out_xh, q8_out, q8_out+out_f32, out_xh+out_f32).
+/// Returns true iff launched; false to fall back safely to existing paths.
+bool q4_qsa_a10_attend_nvfp4_try(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
+                                 const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                                 const float* qg, void* out_xh, float* out_f32, void* q8_out,
+                                 float* part_buf, size_t part_floats,
+                                 int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
+
 namespace metal_detail {
 
 /// Lazily compiles the 2 specialized _fexp kernels + 3 qsa_a10 merge kernels (0 B GPU alloc).
 bool qsa_a10_fexp_ready() noexcept;
 
+/// Lazily compiles the 2 NVFP4 split kernels + 3 qsa_a10 base merge kernels (0 B GPU alloc).
+bool qsa_a10_nvfp4_ready() noexcept;
+
+/// Lazily compiles the specialized NVFP4 _fexp kernel + 3 qsa_a10 base merge kernels (0 B GPU alloc).
+bool qsa_a10_nvfp4_fexp_ready() noexcept;
+
 /// Lazily compiles the 3 8-warp FP32 merge_v2 kernels (0 B GPU alloc).
 bool qsa_a10_merge_v2_ready() noexcept;
+
+/// Lazily compiles the 2 CoW multi-seq split kernels + 3 qsa_a10 merge kernels (0 B GPU alloc).
+bool qsa_a10_cow_ready() noexcept;
+
+/// Lazily compiles the _cow_fexp multi-seq split kernel + 3 qsa_a10 merge kernels (0 B GPU alloc).
+bool qsa_a10_cow_fexp_ready() noexcept;
 
 /// Parse STRATA_METAL_QSA_SEQS_SPLIT_BOOST value: unset/empty/0/off/false/no -> 0;
 /// 1/on/true/yes -> 1; positive integer 2..64 -> that integer; any other invalid string -> 0.
@@ -92,5 +122,45 @@ bool qsa_a10_attend_splits_for_test(const float* q, const uint16_t* keys, const 
                                     int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
                                     bool fexp = true, int force_splits = 0, bool merge_v2 = false);
 
+/// Direct raw launcher for NVFP4-G16 unit parity on BOTH non-Apple10 and Apple10.
+bool qsa_a10_attend_nvfp4_raw(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
+                              const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                              const float* qg, void* out_xh, float* out_f32, void* q8_out,
+                              float* part_buf, size_t part_floats,
+                              int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
+                              bool fexp = false);
+
+/// Test-only NVFP4 launcher overriding n_splits (0 = auto) and merge_v2 (8-warp merge + high-splits).
+bool qsa_a10_attend_nvfp4_splits_for_test(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
+                                          const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                                          const float* qg, void* out_xh, float* out_f32, void* q8_out,
+                                          float* part_buf, size_t part_floats,
+                                          int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
+                                          bool fexp = true, int force_splits = 0, bool merge_v2 = false);
+
+/// Lazily compiles the 4 NVFP4 multi-seq split kernels (1-seg + CoW) + 3 qsa_a10 merge kernels (0 B GPU alloc).
+bool qsa_a10_nvfp4_seqs_ready() noexcept;
+
+/// Lazily compiles the 1-seg NVFP4 multi-seq _fexp split kernel + 3 qsa_a10 merge kernels (0 B GPU alloc).
+bool qsa_a10_nvfp4_seqs_fexp_ready() noexcept;
+
+/// Lazily compiles the CoW NVFP4 multi-seq _fexp split kernel + 3 qsa_a10 merge kernels (0 B GPU alloc).
+bool qsa_a10_nvfp4_seqs_cow_fexp_ready() noexcept;
+
+/// Direct raw launcher for multi-sequence NVFP4-G16 QSA attend (1-seg and 2-seg CoW),
+/// bypassing Apple10/env gates while enforcing all shape/alignment/buffer guards.
+bool qsa_a10_attend_seqs_nvfp4_raw(const float* q, const Q4MetalKvSeqs& seqs,
+                                   const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                                   const float* qg, void* out_xh, float* out_f32, void* q8_out,
+                                   float* part_buf, size_t part_floats,
+                                   int dim, int n_head, int n_kv, float scale, void* stream,
+                                   bool fexp = false, int force_merge_v2 = -1, int force_boost = -1);
+
 }  // namespace metal_detail
+
+/// Opt-in Apple10 multi-sequence NVFP4-G16 QSA attend toggle (1-seg and 2-seg CoW)
+/// (STRATA_METAL_QSA_A10_NVFP4_SEQS, default OFF / 0; requires metal_qsa_a10_fast_enabled()).
+bool metal_qsa_a10_nvfp4_seqs_enabled() noexcept;
+void metal_qsa_a10_nvfp4_seqs_set_override(int v) noexcept;
+
 }  // namespace strata::poly

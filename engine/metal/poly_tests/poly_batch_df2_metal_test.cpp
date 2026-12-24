@@ -1295,6 +1295,210 @@ int test_dflash2_kv_fp16_parity(const std::string& model_dir) {
     return bad;
 }
 
+int test_dflash2_kv_ring_batch_f16_parity(const std::string& model_dir) {
+    using p::DFlash2Drafter;
+    int bad = 0;
+    const int N = 512, V = 256, TAP_N = 2 * N;
+    constexpr int kSlots = 8;  // exercises cap_reqs 4 -> 8 and 31/32 resource table when STRATA_METAL_STEP_R64=0
+
+    ScopedEnv ec0("STRATA_METAL_DF2_BATCH_EARLY_COMMIT", "0");
+    ScopedEnv ab0("STRATA_METAL_DF2_ATTN_BATCH", "0");
+    auto h_embed = rand_f32(size_t(V) * N, 7501u, 0.4f);
+    auto h_head = rand_f32(size_t(V) * N, 7502u, 0.3f);
+    Buffer d_embed(h_embed), d_head(h_head);
+
+    auto setup = [&](DFlash2Drafter& d, const char* kv_fp16_val) -> bool {
+        ScopedEnv e("STRATA_POLY_DF2_KV_FP16", kv_fp16_val);
+        DFlash2Drafter::LoadOptions opts;
+        opts.quant = DFlash2Drafter::WeightQuant::kBF16;
+        std::string err;
+        if (!d.load(model_dir, 0, err, opts)) {
+            std::printf("FAIL kv_ring_batch_f16(%s) load: %s\n", kv_fp16_val, err.c_str());
+            return false;
+        }
+        d.set_graphs_enabled(true);
+        return d.bind_device_embed(d_embed.ptr, p::kTypeF32, V, err) &&
+               d.bind_head(d_head.ptr, p::kTypeF32, V, {}, err) &&
+               d.prepare(nullptr, err);
+    };
+
+    DFlash2Drafter d_f16, d_f32;
+    DFlash2Drafter refs_f16[kSlots];
+    if (!setup(d_f16, "1") || !setup(d_f32, "0")) return 1;
+    for (int i = 0; i < kSlots; ++i) {
+        if (!setup(refs_f16[i], "1")) return 1;
+    }
+
+    std::string err;
+    float* land16 = d_f16.batch_landing(err);
+    float* land32 = d_f32.batch_landing(err);
+    if (!land16 || !land32) {
+        std::printf("FAIL kv_ring_batch_f16 batch_landing: %s\n", err.c_str());
+        return 1;
+    }
+
+    const int nd = d_f16.block_size() - 1;
+    const int num_layers = d_f16.config().num_layers;
+    int64_t pos[kSlots] = {};
+    int tok_mm_f16 = 0;
+    int tok_mm_f32 = 0;
+    float max_perr_f16 = 0.0f;
+    float max_perr_f32 = 0.0f;
+    int disp_checks = 0;
+
+    auto seed_all = [&](int64_t base_pos, int len, uint32_t seed) -> bool {
+        for (int i = 0; i < kSlots; ++i) {
+            d_f16.reset_slot(i);
+            d_f32.reset_slot(i);
+            refs_f16[i].reset();
+            auto h_seed = rand_f32(size_t(len) * TAP_N, seed + uint32_t(i * 37), 0.5f);
+            Buffer d_seed(h_seed);
+            if (!d_f16.context_slot(i, d_seed.as(), len, base_pos, err) ||
+                !d_f32.context_slot(i, d_seed.as(), len, base_pos, err) ||
+                !refs_f16[i].context(d_seed.as(), len, base_pos, err)) {
+                std::printf("FAIL kv_ring_batch_f16 seed slot=%d pos=%lld: %s\n",
+                            i, (long long) base_pos, err.c_str());
+                return false;
+            }
+            pos[i] = base_pos + len;
+        }
+        return true;
+    };
+
+    auto run_round = [&](const char* rname, const std::vector<int>& slots, const std::vector<int>& n_new,
+                         uint32_t seed, bool check_dispatch_delta = false) {
+        const int n_reqs = int(slots.size());
+        std::vector<float> h_land(size_t(d_f16.batch_landing_rows()) * TAP_N, 0.0f);
+        std::vector<std::vector<float>> slot_taps(static_cast<size_t>(n_reqs));
+        DFlash2Drafter::BatchSlotReq reqs[kSlots]{};
+        int off = 0;
+        int n_ctx_slots = 0;
+        for (int i = 0; i < n_reqs; ++i) {
+            const int sl = slots[size_t(i)];
+            const int nn = n_new[size_t(i)];
+            const int32_t anc = 13 + int((seed + uint32_t(i * 29)) % 200u);
+            reqs[i] = {sl, off, nn, pos[sl], anc};
+            if (nn > 0) {
+                ++n_ctx_slots;
+                slot_taps[size_t(i)] = rand_f32(size_t(nn) * TAP_N, seed + uint32_t(i * 53), 0.5f);
+                std::memcpy(h_land.data() + size_t(off) * TAP_N, slot_taps[size_t(i)].data(),
+                            slot_taps[size_t(i)].size() * sizeof(float));
+                off += nn;
+            }
+        }
+        ck(g::memcpy_sync(land16, h_land.data(), h_land.size() * sizeof(float), g::kHostToDevice));
+        ck(g::memcpy_sync(land32, h_land.data(), h_land.size() * sizeof(float), g::kHostToDevice));
+
+        std::vector<int32_t> t16(size_t(n_reqs * nd), -1), t32(size_t(n_reqs * nd), -1);
+        std::vector<float> p16(size_t(n_reqs * nd), -1.0f), p32(size_t(n_reqs * nd), -1.0f);
+        const uint64_t d0_f16 = g::metal::stats().dispatches;
+        const bool ok16 = d_f16.draft_batch(land16, reqs, n_reqs, t16.data(), p16.data(), nd, err);
+        const uint64_t disp_f16 = g::metal::stats().dispatches - d0_f16;
+        const uint64_t d0_f32 = g::metal::stats().dispatches;
+        const bool ok32 = ok16 && d_f32.draft_batch(land32, reqs, n_reqs, t32.data(), p32.data(), nd, err);
+        const uint64_t disp_f32 = g::metal::stats().dispatches - d0_f32;
+        if (!ok16 || !ok32) {
+            std::printf("FAIL kv_ring_batch_f16(%s) draft_batch: %s\n", rname, err.c_str());
+            ++bad;
+            return;
+        }
+        if (check_dispatch_delta) {
+            const uint64_t expect_saved =
+                (n_ctx_slots > 1) ? uint64_t(n_ctx_slots - 1) * uint64_t(num_layers) : 0u;
+            const uint64_t got_saved = (disp_f32 >= disp_f16) ? (disp_f32 - disp_f16) : 0u;
+            ++disp_checks;
+            if (disp_f32 < disp_f16 || got_saved != expect_saved) {
+                std::printf("FAIL kv_ring_batch_f16(%s) dispatch delta: disp_f16=%llu disp_f32=%llu "
+                            "saved=%llu expected=%llu (n_ctx_slots=%d layers=%d)\n",
+                            rname, (unsigned long long) disp_f16, (unsigned long long) disp_f32,
+                            (unsigned long long) got_saved, (unsigned long long) expect_saved,
+                            n_ctx_slots, num_layers);
+                ++bad;
+            }
+        }
+
+        for (int i = 0; i < n_reqs; ++i) {
+            const int sl = slots[size_t(i)];
+            const int nn = n_new[size_t(i)];
+            std::vector<int32_t> rt(size_t(nd), -1);
+            std::vector<float> rp(size_t(nd), -1.0f);
+            bool ok_ref = false;
+            if (nn > 0) {
+                Buffer d_slot(slot_taps[size_t(i)]);
+                ok_ref = refs_f16[sl].draft(d_slot.as(), nn, pos[sl], reqs[i].anchor, rt.data(), rp.data(), err);
+            } else {
+                ok_ref = refs_f16[sl].draft(nullptr, 0, pos[sl], reqs[i].anchor, rt.data(), rp.data(), err);
+            }
+            if (!ok_ref) {
+                std::printf("FAIL kv_ring_batch_f16(%s) ref_f16[%d]: %s\n", rname, sl, err.c_str());
+                ++bad;
+                return;
+            }
+            pos[sl] += nn;
+
+            for (int j = 0; j < nd; ++j) {
+                const size_t idx = size_t(i * nd + j);
+                const float pe_f16 = std::fabs(p16[idx] - rp[size_t(j)]);
+                const float pe_f32 = std::fabs(p16[idx] - p32[idx]);
+                max_perr_f16 = std::max(max_perr_f16, pe_f16);
+                max_perr_f32 = std::max(max_perr_f32, pe_f32);
+                if (t16[idx] != rt[size_t(j)]) {
+                    ++tok_mm_f16;
+                    if (tok_mm_f16 <= 6) {
+                        std::printf("  MISMATCH kv_ring_batch_f16(%s vs scalar_f16) req=%d(slot=%d) j=%d "
+                                    "got=%d(%.6f) ref=%d(%.6f)\n",
+                                    rname, i, sl, j, t16[idx], p16[idx], rt[size_t(j)], rp[size_t(j)]);
+                    }
+                }
+                if (t16[idx] != t32[idx]) {
+                    ++tok_mm_f32;
+                    if (tok_mm_f32 <= 6) {
+                        std::printf("  MISMATCH kv_ring_batch_f16(%s vs fp32) req=%d(slot=%d) j=%d "
+                                    "got=%d(%.6f) fp32=%d(%.6f)\n",
+                                    rname, i, sl, j, t16[idx], p16[idx], t32[idx], p32[idx]);
+                    }
+                }
+                if (!std::isfinite(p16[idx]) || !std::isfinite(p32[idx]) || pe_f16 > 1e-6f || pe_f32 > 2e-3f) ++bad;
+            }
+        }
+    };
+
+    if (!seed_all(/*base_pos=*/0, /*len=*/20, 7600u)) return 1;
+    run_round("n1_ctx3",          {0},          {3},          7610u);
+    run_round("n1_ctx0",          {0},          {0},          7620u);
+    run_round("n2_mixed_0_2",     {1, 0},       {0, 2},       7630u);
+    run_round("n2_mixed_4_0",     {1, 0},       {4, 0},       7640u);
+    run_round("n3_mixed_3_0_2",   {2, 0, 1},    {3, 0, 2},    7650u);
+    run_round("n3_mixed_0_1_0",   {2, 0, 1},    {0, 1, 0},    7660u);
+    run_round("n4_mixed_4_0_2_1", {3, 1, 0, 2}, {4, 0, 2, 1}, 7670u);
+    run_round("n4_warm_all4",     {3, 1, 0, 2}, {2, 3, 1, 4}, 7675u, /*check_dispatch_delta=*/true);
+    run_round("n4_mixed_0_3_0_2", {3, 1, 0, 2}, {0, 3, 0, 2}, 7680u, /*check_dispatch_delta=*/true);
+    run_round("n4_all_zero",      {3, 1, 0, 2}, {0, 0, 0, 0}, 7690u, /*check_dispatch_delta=*/true);
+
+    // Grow cap_reqs 4 -> 8 (kMaxBatchReqs) on the same drafter instances to exercise BatchWork
+    // h_ctx_req reallocation and all 8 kring/vring/tag slots (31/32 Metal resource table entries).
+    const std::vector<int> slots8 = {7, 5, 3, 1, 6, 4, 2, 0};
+    run_round("n8_grow_warm",     slots8, {2, 0, 3, 1, 2, 0, 4, 1}, 7692u);
+    run_round("n8_warm_mixed6",   slots8, {1, 2, 0, 3, 1, 2, 0, 2}, 7695u, /*check_dispatch_delta=*/true);
+    run_round("n8_all_zero",      slots8, {0, 0, 0, 0, 0, 0, 0, 0}, 7698u, /*check_dispatch_delta=*/true);
+
+    // Ring wrap-around crossing kRing (2064) with n_reqs=1..4 & 8 and mixed n_new=0 / n_new>0.
+    if (!seed_all(/*base_pos=*/2046, /*len=*/16, 7700u)) return 1;
+    run_round("wrap_n1_cross",    {0},          {4},          7710u);
+    run_round("wrap_n2_mixed",    {0, 1},       {0, 5},       7720u);
+    run_round("wrap_n3_mixed",    {2, 0, 1},    {4, 2, 0},    7730u);
+    run_round("wrap_n4_cross",    {3, 2, 1, 0}, {5, 0, 3, 2}, 7740u);
+    run_round("wrap_n4_past",     {3, 2, 1, 0}, {0, 2, 0, 3}, 7750u, /*check_dispatch_delta=*/true);
+    run_round("wrap_n4_zero",     {3, 2, 1, 0}, {0, 0, 0, 0}, 7760u, /*check_dispatch_delta=*/true);
+    run_round("wrap_n8_cross",    {7, 6, 5, 4, 3, 2, 1, 0}, {4, 0, 3, 5, 2, 0, 1, 3}, 7770u);
+
+    if (tok_mm_f16 > 0 || tok_mm_f32 > 0) ++bad;
+    std::printf("[%s] DFlash2 batched FP16 KV-ring default (EARLY_COMMIT=0, n_reqs=1..4&8, mixed n_new=0, wrap, "
+                "disp_checks=%d): mm_f16=%d (perr=%.2e) mm_f32=%d (perr=%.2e) bad=%d\n",
+                bad == 0 ? "PASS" : "FAIL", disp_checks, tok_mm_f16, max_perr_f16, tok_mm_f32, max_perr_f32, bad);
+    return bad;
+}
+
 // ============================================================================
 // 7. Batched Block-Tiled FP16 Attention (df2_attn_part_batch_f16 + merge_batch)
 // ============================================================================
@@ -2235,7 +2439,8 @@ int test_dflash2_batch_early_commit_parity(g::Stream s, const std::string& model
             }
         }
 
-        // Direct draft_batch() Step A with STRATA_METAL_DF2_BATCH_EARLY_COMMIT=1 vs =0.
+        // Verify direct draft_batch() Step A stays bit-exact regardless of STRATA_METAL_DF2_BATCH_EARLY_COMMIT=1 vs =0
+        // (batched FP16 KV-ring scatter is always active whenever kv_fp16 is enabled).
         {
             const int c_direct[n_slots] = {2, 3, 1, 4};
             int tot = 0;
@@ -2807,6 +3012,428 @@ int test_dflash2_batch_q6k_compact_head_a10() {
     return bad;
 }
 
+int test_dflash2_step_r64_batch16(const std::string& model_dir) {
+    using p::DFlash2Drafter;
+    if (!p::metal_planar_pack_a10_available() ||
+        p::metal_detail::hw_topo().host_ram_bytes < (uint64_t(96) << 30)) {
+        std::printf("SKIP dflash2_step_r64_batch16 (requires Apple10 and >= 96 GiB RAM)\n");
+        return 0;
+    }
+
+    struct OverrideGuard {
+        OverrideGuard() { p::metal_step_r64_set_override(0); }
+        ~OverrideGuard() { p::metal_step_r64_set_override(-1); }
+    } r64_guard;
+
+    ScopedEnv ec0("STRATA_METAL_DF2_BATCH_EARLY_COMMIT", "0");
+    ScopedEnv ab1("STRATA_METAL_DF2_ATTN_BATCH", "1");
+    ScopedEnv kv1("STRATA_POLY_DF2_KV_FP16", "1");
+
+    int bad = 0;
+    constexpr int N = 512, V = 256, TAP_N = 2 * N;
+    constexpr int kSlots = 16;
+    auto h_embed = rand_f32(size_t(V) * N, 8801u, 0.4f);
+    auto h_head = rand_f32(size_t(V) * N, 8802u, 0.3f);
+    Buffer d_embed(h_embed), d_head(h_head);
+
+    auto setup = [&](DFlash2Drafter& d) -> bool {
+        DFlash2Drafter::LoadOptions opts;
+        opts.quant = DFlash2Drafter::WeightQuant::kBF16;
+        std::string err;
+        if (!d.load(model_dir, 0, err, opts)) {
+            std::printf("FAIL step_r64_batch16 load: %s\n", err.c_str());
+            return false;
+        }
+        d.set_graphs_enabled(true);
+        return d.bind_device_embed(d_embed.ptr, p::kTypeF32, V, err) &&
+               d.bind_head(d_head.ptr, p::kTypeF32, V, {}, err) &&
+               d.prepare(nullptr, err);
+    };
+
+    DFlash2Drafter d, d_ref;
+    if (!setup(d) || !setup(d_ref)) return 1;
+
+    std::string err;
+    const int nd = d.block_size() - 1;
+    int64_t pos[kSlots] = {};
+    auto h_seed = rand_f32(size_t(12) * TAP_N, 8810u, 0.5f);
+    Buffer d_seed(h_seed);
+    if (!d.context_slot(0, d_seed.as(), 12, 0, err) ||
+        !d_ref.context_slot(0, d_seed.as(), 12, 0, err)) {
+        std::printf("FAIL step_r64_batch16 seed 0: %s\n", err.c_str());
+        return 1;
+    }
+    pos[0] = 12;
+    for (int i = 1; i < kSlots; ++i) {
+        if (!d.copy_slot(0, i, err) || !d_ref.copy_slot(0, i, err)) {
+            std::printf("FAIL step_r64_batch16 copy_slot %d: %s\n", i, err.c_str());
+            return 1;
+        }
+        pos[i] = 12;
+    }
+
+    // 1) Start with override(0): landing=32, cap_reqs=8; confirm n_reqs=9 is rejected.
+    if (d.batch_landing_rows() != 32) {
+        std::printf("FAIL step_r64_batch16 expected landing_rows=32 when off, got %d\n", d.batch_landing_rows());
+        ++bad;
+    }
+    float* land32 = d.batch_landing(err);
+    if (!land32) {
+        std::printf("FAIL step_r64_batch16 batch_landing(32): %s\n", err.c_str());
+        return 1;
+    }
+    const uint64_t vram_off = d.vram_bytes();
+    float max_perr = 0.0f;
+    int tok_mm = 0;
+
+    auto run_round = [&](const char* rname, const std::vector<int>& slots, const std::vector<int>& n_new,
+                         float* land_dev, uint32_t seed) -> bool {
+        const int n_reqs = int(slots.size());
+        const int land_rows = d.batch_landing_rows();
+        std::vector<float> h_land(size_t(land_rows) * TAP_N, 0.0f);
+        std::vector<std::vector<float>> slot_taps(static_cast<size_t>(n_reqs));
+        DFlash2Drafter::BatchSlotReq reqs[kSlots]{};
+        int off = 0;
+        for (int i = 0; i < n_reqs; ++i) {
+            const int sl = slots[size_t(i)];
+            const int nn = n_new[size_t(i)];
+            const int32_t anc = 11 + int((seed + uint32_t(i * 31)) % 200u);
+            reqs[i] = {sl, off, nn, pos[sl], anc};
+            if (nn > 0) {
+                slot_taps[size_t(i)] = rand_f32(size_t(nn) * TAP_N, seed + uint32_t(i * 47), 0.5f);
+                std::memcpy(h_land.data() + size_t(off) * TAP_N, slot_taps[size_t(i)].data(),
+                            slot_taps[size_t(i)].size() * sizeof(float));
+                off += nn;
+            }
+        }
+        ck(g::memcpy_sync(land_dev, h_land.data(), h_land.size() * sizeof(float), g::kHostToDevice));
+
+        std::vector<int32_t> got_t(size_t(n_reqs * nd), -1);
+        std::vector<float> got_p(size_t(n_reqs * nd), -1.0f);
+        if (!d.draft_batch(land_dev, reqs, n_reqs, got_t.data(), got_p.data(), nd, err)) {
+            std::printf("FAIL step_r64_batch16(%s) draft_batch: %s\n", rname, err.c_str());
+            return false;
+        }
+        for (int i = 0; i < n_reqs; ++i) {
+            const int sl = slots[size_t(i)];
+            const int nn = n_new[size_t(i)];
+            std::vector<int32_t> ref_t(static_cast<size_t>(nd), -1);
+            std::vector<float> ref_p(static_cast<size_t>(nd), -1.0f);
+            std::unique_ptr<Buffer> d_tp;
+            if (nn > 0) d_tp = std::make_unique<Buffer>(slot_taps[size_t(i)]);
+            if (!d_ref.draft_slot(sl, d_tp ? d_tp->as() : nullptr, nn, pos[sl], reqs[i].anchor,
+                                  ref_t.data(), ref_p.data(), err)) {
+                std::printf("FAIL step_r64_batch16(%s) ref draft_slot(%d): %s\n", rname, sl, err.c_str());
+                return false;
+            }
+            pos[sl] += nn;
+            for (int j = 0; j < nd; ++j) {
+                const int32_t gt = got_t[size_t(i * nd + j)];
+                const int32_t rt = ref_t[size_t(j)];
+                const float gp = got_p[size_t(i * nd + j)];
+                const float rp = ref_p[size_t(j)];
+                if (gt != rt) ++tok_mm;
+                max_perr = std::max(max_perr, std::fabs(gp - rp));
+            }
+        }
+        return true;
+    };
+
+    const std::vector<int> slots8 = {0, 1, 2, 3, 4, 5, 6, 7};
+    if (!run_round("off_n8_ctx16", slots8, {2, 2, 2, 2, 2, 2, 2, 2}, land32, 8820u)) return 1;
+    {
+        DFlash2Drafter::BatchSlotReq bad_reqs[9]{};
+        for (int i = 0; i < 9; ++i) bad_reqs[i] = {i, 0, 0, pos[i], 15};
+        std::vector<int32_t> bt(size_t(9 * nd), -1);
+        std::vector<float> bp(size_t(9 * nd), -1.0f);
+        if (d.draft_batch(land32, bad_reqs, 9, bt.data(), bp.data(), nd, err)) {
+            std::printf("FAIL step_r64_batch16 override(0) accepted n_reqs=9\n");
+            ++bad;
+        }
+    }
+
+    // 2) Flip override(1): landing upgrades 32 -> 64, BatchWork grows 8 -> 16 & 32 -> 64,
+    //    and BatchGraphKey::step_r64 isolates the n_reqs=8 graph key cleanly.
+    p::metal_step_r64_set_override(1);
+    if (d.batch_landing_rows() != 64) {
+        std::printf("FAIL step_r64_batch16 expected landing_rows=64 when on, got %d\n", d.batch_landing_rows());
+        ++bad;
+    }
+    float* land64 = d.batch_landing(err);
+    if (!land64 || d.vram_bytes() <= vram_off) {
+        std::printf("FAIL step_r64_batch16 landing upgrade (%llu -> %llu): %s\n",
+                    (unsigned long long) vram_off, (unsigned long long) d.vram_bytes(), err.c_str());
+        return 1;
+    }
+
+    const std::vector<int> slots9 = {0, 1, 2, 3, 4, 5, 6, 7, 8};
+    const std::vector<int> slots16 = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    if (!run_round("on_n8_key_toggle", slots8, {2, 2, 2, 2, 2, 2, 2, 2}, land64, 8830u)) return 1;
+    if (!run_round("on_n9_ctx33", slots9, {4, 4, 4, 4, 4, 4, 3, 3, 3}, land64, 8840u)) return 1;
+    if (!run_round("on_n16_ctx64", slots16, std::vector<int>(16, 4), land64, 8850u)) return 1;
+    if (!run_round("on_n16_ctx0", slots16, std::vector<int>(16, 0), land64, 8860u)) return 1;
+
+    if (tok_mm > 0 || max_perr > 1e-4f) ++bad;
+    std::printf("[%s] DFlash2 STRATA_METAL_STEP_R64=1 batch16 (n=8 toggle, n=9/ctx=33, n=16/ctx=64, ctx=0): "
+                "tok_mm=%d max_perr=%.2e bad=%d\n",
+                bad == 0 ? "PASS" : "FAIL", tok_mm, max_perr, bad);
+    return bad;
+}
+
+int test_dflash2_step_r256_batch64(g::Stream s, const std::string& model_dir) {
+    using p::DFlash2Drafter;
+    if (!p::metal_planar_pack_a10_available() ||
+        p::metal_detail::hw_topo().host_ram_bytes < (uint64_t(96) << 30)) {
+        std::printf("SKIP dflash2_step_r256_batch64 (requires Apple10 and >= 96 GiB RAM)\n");
+        return 0;
+    }
+
+    struct OverrideGuard {
+        OverrideGuard() {
+            p::metal_step_r64_set_override(0);
+            p::metal_step_r256_set_override(0);
+        }
+        ~OverrideGuard() {
+            p::metal_step_r256_set_override(-1);
+            p::metal_step_r64_set_override(-1);
+        }
+    } r256_guard;
+
+    ScopedEnv ec0("STRATA_METAL_DF2_BATCH_EARLY_COMMIT", "0");
+    ScopedEnv ab1("STRATA_METAL_DF2_ATTN_BATCH", "1");
+    ScopedEnv kv1("STRATA_POLY_DF2_KV_FP16", "1");
+
+    int bad = 0;
+    constexpr int N = 512, V = 256, TAP_N = 2 * N;
+    constexpr int kSlots = 64;
+    constexpr int kTestNd = 3;
+    auto h_embed = rand_f32(size_t(V) * N, 9901u, 0.4f);
+    auto h_head = rand_f32(size_t(V) * N, 9902u, 0.3f);
+    Buffer d_embed(h_embed), d_head(h_head);
+
+    auto setup = [&](DFlash2Drafter& d) -> bool {
+        DFlash2Drafter::LoadOptions opts;
+        opts.quant = DFlash2Drafter::WeightQuant::kBF16;
+        std::string err;
+        if (!d.load(model_dir, 0, err, opts)) {
+            std::printf("FAIL step_r256_batch64 load: %s\n", err.c_str());
+            return false;
+        }
+        d.set_graphs_enabled(true);
+        return d.bind_device_embed(d_embed.ptr, p::kTypeF32, V, err) &&
+               d.bind_head(d_head.ptr, p::kTypeF32, V, {}, err) &&
+               d.prepare(nullptr, err);
+    };
+
+    DFlash2Drafter d, d_ref;
+    if (!setup(d) || !setup(d_ref)) return 1;
+
+    std::string err;
+    const int nd_ref = d.block_size() - 1;
+    if (nd_ref < kTestNd) {
+        std::printf("FAIL step_r256_batch64 block_size()-1=%d < %d\n", nd_ref, kTestNd);
+        return 1;
+    }
+    int64_t pos[kSlots] = {};
+    auto h_seed = rand_f32(size_t(12) * TAP_N, 9910u, 0.5f);
+    Buffer d_seed(h_seed);
+    if (!d.context_slot(0, d_seed.as(), 12, 0, err) ||
+        !d_ref.context_slot(0, d_seed.as(), 12, 0, err)) {
+        std::printf("FAIL step_r256_batch64 seed 0: %s\n", err.c_str());
+        return 1;
+    }
+    pos[0] = 12;
+    for (int i = 1; i < kSlots; ++i) {
+        if (!d.copy_slot(0, i, err) || !d_ref.copy_slot(0, i, err)) {
+            std::printf("FAIL step_r256_batch64 copy_slot %d: %s\n", i, err.c_str());
+            return 1;
+        }
+        pos[i] = 12;
+    }
+
+    // 1) Start with both overrides at 0: landing=32, cap_reqs=8; confirm n_reqs=9 is rejected.
+    if (d.batch_landing_rows() != 32) {
+        std::printf("FAIL step_r256_batch64 expected landing_rows=32 when off, got %d\n", d.batch_landing_rows());
+        ++bad;
+    }
+    float* land32 = d.batch_landing(err);
+    if (!land32) {
+        std::printf("FAIL step_r256_batch64 batch_landing(32): %s\n", err.c_str());
+        return 1;
+    }
+    const uint64_t vram_off = d.vram_bytes();
+    float max_perr = 0.0f;
+    int tok_mm = 0;
+
+    auto run_round = [&](const char* rname, const std::vector<int>& slots, const std::vector<int>& n_new,
+                         float* land_dev, uint32_t seed, int nd_use = kTestNd) -> bool {
+        const int n_reqs = int(slots.size());
+        const int land_rows = d.batch_landing_rows();
+        std::vector<float> h_land(size_t(land_rows) * TAP_N, 0.0f);
+        std::vector<std::vector<float>> slot_taps(static_cast<size_t>(n_reqs));
+        DFlash2Drafter::BatchSlotReq reqs[kSlots]{};
+        int off = 0;
+        for (int i = 0; i < n_reqs; ++i) {
+            const int sl = slots[size_t(i)];
+            const int nn = n_new[size_t(i)];
+            const int32_t anc = 11 + int((seed + uint32_t(i * 31)) % 200u);
+            reqs[i] = {sl, off, nn, pos[sl], anc};
+            if (nn > 0) {
+                slot_taps[size_t(i)] = rand_f32(size_t(nn) * TAP_N, seed + uint32_t(i * 47), 0.5f);
+                std::memcpy(h_land.data() + size_t(off) * TAP_N, slot_taps[size_t(i)].data(),
+                            slot_taps[size_t(i)].size() * sizeof(float));
+                off += nn;
+            }
+        }
+        ck(g::memcpy_sync(land_dev, h_land.data(), h_land.size() * sizeof(float), g::kHostToDevice));
+
+        std::vector<int32_t> got_t(size_t(n_reqs * nd_use), -1);
+        std::vector<float> got_p(size_t(n_reqs * nd_use), -1.0f);
+        if (!d.draft_batch(land_dev, reqs, n_reqs, got_t.data(), got_p.data(), nd_use, err, nd_use)) {
+            std::printf("FAIL step_r256_batch64(%s) draft_batch: %s\n", rname, err.c_str());
+            return false;
+        }
+        for (int i = 0; i < n_reqs; ++i) {
+            const int sl = slots[size_t(i)];
+            const int nn = n_new[size_t(i)];
+            std::vector<int32_t> ref_t(static_cast<size_t>(nd_ref), -1);
+            std::vector<float> ref_p(static_cast<size_t>(nd_ref), -1.0f);
+            std::unique_ptr<Buffer> d_tp;
+            if (nn > 0) d_tp = std::make_unique<Buffer>(slot_taps[size_t(i)]);
+            if (!d_ref.draft_slot(sl, d_tp ? d_tp->as() : nullptr, nn, pos[sl], reqs[i].anchor,
+                                  ref_t.data(), ref_p.data(), err)) {
+                std::printf("FAIL step_r256_batch64(%s) ref draft_slot(%d): %s\n", rname, sl, err.c_str());
+                return false;
+            }
+            pos[sl] += nn;
+            for (int j = 0; j < nd_use; ++j) {
+                const int32_t gt = got_t[size_t(i * nd_use + j)];
+                const int32_t rt = ref_t[size_t(j)];
+                const float gp = got_p[size_t(i * nd_use + j)];
+                const float rp = ref_p[size_t(j)];
+                if (gt != rt) ++tok_mm;
+                max_perr = std::max(max_perr, std::fabs(gp - rp));
+            }
+        }
+        return true;
+    };
+
+    const std::vector<int> slots8 = {0, 1, 2, 3, 4, 5, 6, 7};
+    if (!run_round("off_n8_ctx16", slots8, {2, 2, 2, 2, 2, 2, 2, 2}, land32, 9920u)) return 1;
+    {
+        DFlash2Drafter::BatchSlotReq bad_reqs[9]{};
+        for (int i = 0; i < 9; ++i) bad_reqs[i] = {i, 0, 0, pos[i], 15};
+        std::vector<int32_t> bt(size_t(9 * kTestNd), -1);
+        std::vector<float> bp(size_t(9 * kTestNd), -1.0f);
+        if (d.draft_batch(land32, bad_reqs, 9, bt.data(), bp.data(), kTestNd, err, kTestNd)) {
+            std::printf("FAIL step_r256_batch64 override(0,0) accepted n_reqs=9\n");
+            ++bad;
+        }
+    }
+
+    // 2) Flip r256 override(1) while keeping r64 override(0): landing upgrades 32 -> 256,
+    //    BatchWork grows 8 -> 64 & 32 -> 256, and BatchGraphKey::step_r256 isolates the n_reqs=8 graph key.
+    p::metal_step_r256_set_override(1);
+    if (d.batch_landing_rows() != 256) {
+        std::printf("FAIL step_r256_batch64 expected landing_rows=256 when on, got %d\n", d.batch_landing_rows());
+        ++bad;
+    }
+    float* land256 = d.batch_landing(err);
+    if (!land256 || d.vram_bytes() <= vram_off) {
+        std::printf("FAIL step_r256_batch64 landing upgrade (%llu -> %llu): %s\n",
+                    (unsigned long long) vram_off, (unsigned long long) d.vram_bytes(), err.c_str());
+        return 1;
+    }
+
+    std::vector<int> slots17(17), slots32(32), slots64(64);
+    for (int i = 0; i < 17; ++i) slots17[size_t(i)] = i;
+    for (int i = 0; i < 32; ++i) slots32[size_t(i)] = i;
+    for (int i = 0; i < 64; ++i) slots64[size_t(i)] = i;
+    if (!run_round("on_n8_key_toggle", slots8, {2, 2, 2, 2, 2, 2, 2, 2}, land256, 9930u)) return 1;
+    if (!run_round("on_n17_ctx68", slots17, std::vector<int>(17, 4), land256, 9940u)) return 1;
+    if (!run_round("on_n32_ctx128", slots32, std::vector<int>(32, 4), land256, 9950u)) return 1;
+    if (!run_round("on_n64_ctx256", slots64, std::vector<int>(64, 4), land256, 9960u)) return 1;
+    if (!run_round("on_n64_ctx0", slots64, std::vector<int>(64, 0), land256, 9970u)) return 1;
+    // D = 64 * 7 = 448 > 256 exercises the 2-iteration head_tile_step=256 loop.
+    if (!run_round("on_n64_ctx0_nd7", slots64, std::vector<int>(64, 0), land256, 9980u, nd_ref)) return 1;
+    // Async commit_batch_after at n_reqs=64, total_ctx=256 (early_commit path).
+    {
+        g::Event ev_tap = nullptr;
+        ck(g::event_create(&ev_tap));
+        struct EventGuard {
+            g::Event ev;
+            ~EventGuard() {
+                if (ev) (void) g::event_destroy(ev);
+            }
+        } ev_guard{ev_tap};
+
+        std::vector<float> h_spec(size_t(256) * TAP_N, 0.0f);
+        std::vector<std::vector<float>> slot_spec(kSlots);
+        DFlash2Drafter::BatchSlotReq spec_reqs[kSlots]{};
+        DFlash2Drafter::BatchSlotReq draft_reqs[kSlots]{};
+        for (int i = 0; i < kSlots; ++i) {
+            slot_spec[size_t(i)] = rand_f32(size_t(4) * TAP_N, 9990u + uint32_t(i * 19), 0.5f);
+            std::memcpy(h_spec.data() + size_t(i * 4) * TAP_N, slot_spec[size_t(i)].data(),
+                        slot_spec[size_t(i)].size() * sizeof(float));
+            spec_reqs[i] = {i, i * 4, 4, pos[i], 0};
+            const int32_t anc = 29 + int((9990u + uint32_t(i * 31)) % 200u);
+            draft_reqs[i] = {i, 0, 0, pos[i] + 4, anc};
+        }
+        Buffer d_src(h_spec);
+        ck(g::memcpy_async(land256, d_src.ptr, h_spec.size() * sizeof(float), g::kDeviceToDevice, s));
+        ck(g::metal::submit(s));
+        ck(g::event_record(ev_tap, s));
+
+        if (!d.commit_batch_after(ev_tap, land256, spec_reqs, kSlots, err)) {
+            std::printf("FAIL step_r256_batch64(early_commit_n64_ctx256) commit_batch_after: %s\n", err.c_str());
+            return 1;
+        }
+        ck(g::stream_synchronize(s));
+
+        std::vector<int32_t> got_t(size_t(kSlots * kTestNd), -1);
+        std::vector<float> got_p(size_t(kSlots * kTestNd), -1.0f);
+        if (!d.draft_batch(land256, draft_reqs, kSlots, got_t.data(), got_p.data(), kTestNd, err, kTestNd)) {
+            std::printf("FAIL step_r256_batch64(early_commit_n64_ctx256) draft_batch: %s\n", err.c_str());
+            return 1;
+        }
+        for (int i = 0; i < kSlots; ++i) {
+            std::vector<int32_t> ref_t(static_cast<size_t>(nd_ref), -1);
+            std::vector<float> ref_p(static_cast<size_t>(nd_ref), -1.0f);
+            Buffer d_tp(slot_spec[size_t(i)]);
+            if (!d_ref.draft_slot(i, d_tp.as(), 4, pos[i], draft_reqs[i].anchor,
+                                  ref_t.data(), ref_p.data(), err)) {
+                std::printf("FAIL step_r256_batch64(early_commit_n64_ctx256) ref draft_slot(%d): %s\n", i, err.c_str());
+                return 1;
+            }
+            pos[i] += 4;
+            for (int j = 0; j < kTestNd; ++j) {
+                const int32_t gt = got_t[size_t(i * kTestNd + j)];
+                const int32_t rt = ref_t[size_t(j)];
+                const float gp = got_p[size_t(i * kTestNd + j)];
+                const float rp = ref_p[size_t(j)];
+                if (gt != rt) ++tok_mm;
+                max_perr = std::max(max_perr, std::fabs(gp - rp));
+            }
+        }
+    }
+    {
+        DFlash2Drafter::BatchSlotReq bad_reqs[65]{};
+        for (int i = 0; i < 65; ++i) bad_reqs[i] = {i, 0, 0, 12, 15};
+        std::vector<int32_t> bt(size_t(65 * kTestNd), -1);
+        std::vector<float> bp(size_t(65 * kTestNd), -1.0f);
+        if (d.draft_batch(land256, bad_reqs, 65, bt.data(), bp.data(), kTestNd, err, kTestNd)) {
+            std::printf("FAIL step_r256_batch64 override(0,1) accepted n_reqs=65\n");
+            ++bad;
+        }
+    }
+
+    if (tok_mm > 0 || max_perr > 1e-4f) ++bad;
+    std::printf("[%s] DFlash2 STRATA_METAL_STEP_R256=1 batch64 (n=8 toggle, n=17/ctx=68, n=32/ctx=128, n=64/ctx=256, ctx=0, nd=7, early_commit=1): "
+                "tok_mm=%d max_perr=%.2e bad=%d\n",
+                bad == 0 ? "PASS" : "FAIL", tok_mm, max_perr, bad);
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -2836,6 +3463,7 @@ int main() {
     bad += test_dflash2_batch_graphs(tmp_dir, false, "host_embed");
     bad += test_dflash2_batch_head_indexed(tmp_dir);
     bad += test_dflash2_kv_fp16_parity(tmp_dir);
+    bad += test_dflash2_kv_ring_batch_f16_parity(tmp_dir);
     bad += test_df2_attn_batch_f16_parity(s);
     bad += test_dflash2_context_slot_async_parity(tmp_dir);
     bad += test_dflash2_dynamic_nd_override_no_thrash(tmp_dir);
@@ -2843,6 +3471,8 @@ int main() {
     bad += test_dflash2_batch_early_commit_parity(s, tmp_dir);
     bad += test_df2_mini_tree_and_graph_key_isolation(tmp_dir);
     bad += test_dflash2_batch_q6k_compact_head_a10();
+    bad += test_dflash2_step_r64_batch16(tmp_dir);
+    bad += test_dflash2_step_r256_batch64(s, tmp_dir);
 
     std::error_code ec;
     std::filesystem::remove_all(tmp_dir, ec);

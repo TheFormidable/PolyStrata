@@ -152,8 +152,8 @@ bool moe_a10_ready() noexcept {
         try {
             std::string err;
             const auto& src = metal_detail::moe_a10_source();
-            return gpu::metal::pipeline(kLibName, src.c_str(), "poly_a10_moe_gu_direct_q4_K", err) != nullptr &&
-                   gpu::metal::pipeline(kLibName, src.c_str(), "poly_a10_moe_dn_w32_q4_K", err) != nullptr;
+            return strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_moe_gu_direct_q4_K", err) != nullptr &&
+                   strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_moe_dn_w32_q4_K", err) != nullptr;
         } catch (...) {
             return false;
         }
@@ -441,7 +441,7 @@ void warm_moe_a10_pipelines() {
             "poly_a10_moe_dn_w64_q6_K",
         };
         for (const char* k : kKernels) {
-            gpu::metal::pipeline(kLibName, src.c_str(), k, err);
+            strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err);
         }
         return true;
     }();
@@ -453,7 +453,7 @@ void warm_moe_a10_pipelines() {
             for (const char* k : {"poly_a10_moe_dn_n8_q6_K",
                                   "poly_a10_moe_dn_n8_w32_q6_K",
                                   "poly_a10_moe_dn_n8_w64_q6_K"}) {
-                gpu::metal::pipeline(kLibName, src.c_str(), k, err);
+                strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err);
             }
             return true;
         }();
@@ -466,7 +466,7 @@ void warm_moe_a10_pipelines() {
             for (const char* k : {"poly_a10_moe_gu_direct_m2r_q4_K",
                                   "poly_a10_moe_gu_direct_m2r_q5_K",
                                   "poly_a10_moe_gu_direct_m2r_q6_K"}) {
-                gpu::metal::pipeline(kLibName, src.c_str(), k, err);
+                strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err);
             }
             return true;
         }();
@@ -478,7 +478,7 @@ void warm_moe_a10_pipelines() {
 bool metal_moe_a10_fits(int gu_type, int d_type, int n_embd, int n_ff_exp, int n_tok, int n_used) noexcept {
     if (!metal_moe_a10_enabled()) return false;
     if (!moe_a10_type_tag(gu_type) || !moe_a10_type_tag(d_type)) return false;
-    if (n_tok < 4 || n_tok > metal_a10_max_decode_rows() || n_used < 1) return false;
+    if (n_tok < metal_a10_small_n_moe_min_rows() || n_tok > metal_a10_max_decode_rows() || n_used < 1) return false;
     const int64_t rr = int64_t(n_tok) * int64_t(n_used);
     if (rr < 1 || rr > 256) return false;
     if (n_embd < 256 || (n_embd % 256) != 0) return false;

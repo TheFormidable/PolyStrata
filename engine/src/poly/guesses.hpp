@@ -20,9 +20,113 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 
 namespace strata::poly {
+
+inline constexpr int kStreamWarmupMaxRounds = 64;
+
+/// Parse STRATA_METAL_STREAM_WARMUP_ROUNDS:
+/// - nullptr, empty, non-digit characters (including spaces or signs), or value <= 0 -> 0 (Default-OFF)
+/// - positive integer -> clamped to [1, kStreamWarmupMaxRounds]
+inline int parse_stream_warmup_rounds_env(const char* raw) noexcept {
+    if (!raw || !*raw) return 0;
+    int val = 0;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(raw); *p; ++p) {
+        if (*p < '0' || *p > '9') return 0;
+        const int d = static_cast<int>(*p - '0');
+        if (val > kStreamWarmupMaxRounds) continue;
+        val = val * 10 + d;
+        if (val > kStreamWarmupMaxRounds) val = kStreamWarmupMaxRounds + 1;
+    }
+    if (val <= 0) return 0;
+    return val > kStreamWarmupMaxRounds ? kStreamWarmupMaxRounds : val;
+}
+
+/// Warmup predicate for Guesses::end():
+/// - Default-OFF (warmup_rounds <= 0) or all_cached: legacy swap-delta check (swaps_now > swaps0).
+/// - Opt-in partial-cache streaming (warmup_rounds > 0 && !all_cached): only the first `warmup_rounds`
+///   decode steps of a request count as warmup, so continuous cold-expert swapping does not permanently
+///   discard verify/draft latency samples.
+inline bool is_stream_warmup_round(int warmup_rounds, bool all_cached, int64_t decode_step,
+                                   int64_t swaps_now, int64_t swaps0) noexcept {
+    if (warmup_rounds <= 0 || all_cached) return swaps_now > swaps0;
+    return decode_step <= static_cast<int64_t>(warmup_rounds);
+}
+
+/// DFlash2 cumulative confidence cap: return the longest prefix of `p[0..n-1]` whose cumulative
+/// probability product stays >= `conf_cut`. Returns `n` unchanged when `conf_cut <= 0` or non-finite.
+inline int df2_conf_cap(const float* p, int n, float conf_cut) noexcept {
+    if (n <= 0 || !p) return 0;
+    if (!(conf_cut > 0.f) || !std::isfinite(conf_cut)) return n;
+    double chain = 1.0;
+    int keep = 0;
+    for (int i = 0; i < n; ++i) {
+        if (!std::isfinite(p[i]) || p[i] <= 0.f) break;
+        chain *= std::min((double) p[i], 1.0);
+        if (chain < (double) conf_cut) break;
+        ++keep;
+    }
+    return keep;
+}
+
+/// Hardware-tier auto threshold for DFlash2 cumulative confidence cutoff (`--dflash2-conf-cut auto`).
+/// Applies steeper cutoffs on partial-cache streaming and lower-core Apple Silicon GPUs while staying
+/// off (0.0f) on high-core flat-verify GPUs (>40 cores) and all-cached non-Metal backends.
+inline float resolve_df2_conf_cut_auto(int gpu_cores, bool all_cached) noexcept {
+    if (!all_cached) return 0.55f;
+    if (gpu_cores > 0 && gpu_cores <= 24) return 0.50f;
+    if (gpu_cores > 24 && gpu_cores <= 40) return 0.35f;
+    return 0.0f;
+}
+
+/// Parse STRATA_POLY_DF2_CONF_CUT value:
+/// - null/empty/whitespace, case-insensitive 0/off/false/no, or non-negative float 0 -> 0.0f (off, *valid = true)
+/// - case-insensitive auto/on/true/yes -> -1.0f (auto, *valid = true)
+/// - finite float x in (0, 1] -> x (*valid = true)
+/// - anything else -> 0.0f (*valid = false, fail closed to off)
+inline float parse_df2_conf_cut_env(const char* raw, bool* valid = nullptr) noexcept {
+    auto finish = [&](float v, bool ok) noexcept {
+        if (valid) *valid = ok;
+        return v;
+    };
+    if (!raw) return finish(0.0f, true);
+    auto is_space = [](unsigned char c) noexcept {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    while (*raw && is_space(static_cast<unsigned char>(*raw))) ++raw;
+    const char* end_trim = raw;
+    while (*end_trim) ++end_trim;
+    while (end_trim > raw && is_space(static_cast<unsigned char>(end_trim[-1]))) --end_trim;
+    const size_t len = static_cast<size_t>(end_trim - raw);
+    if (len == 0) return finish(0.0f, true);
+
+    if (len >= 64) return finish(0.0f, false);
+    char buf[64];
+    for (size_t i = 0; i < len; ++i) {
+        const char c = raw[i];
+        buf[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+    }
+    buf[len] = '\0';
+
+    if (std::strcmp(buf, "0") == 0 || std::strcmp(buf, "off") == 0 ||
+        std::strcmp(buf, "false") == 0 || std::strcmp(buf, "no") == 0) {
+        return finish(0.0f, true);
+    }
+    if (std::strcmp(buf, "auto") == 0 || std::strcmp(buf, "on") == 0 ||
+        std::strcmp(buf, "true") == 0 || std::strcmp(buf, "yes") == 0) {
+        return finish(-1.0f, true);
+    }
+    if (buf[0] == '-') return finish(0.0f, false);
+    char* num_end = nullptr;
+    const float x = std::strtof(buf, &num_end);
+    if (num_end == buf || *num_end != '\0' || !std::isfinite(x) || std::signbit(x) || x < 0.0f || x > 1.0f) {
+        return finish(0.0f, false);
+    }
+    return finish(x == 0.0f ? 0.0f : x, true);
+}
 
 /// Drafter family whose cumulative acceptance bin table is queried (Basalt c30aefe1).
 /// MTP and DFlash2 keep separate calibration tables so MTP's conservative RAM-spill tuning never slows DFlash2
@@ -144,10 +248,67 @@ struct Gate {
 class Guesses {
 public:
     static constexpr int kFresh = 32;             ///< the rounds for which a time is believed
+    static constexpr int kFreshAtOnce = 64;       ///< extended freshness for at-once block drafters (8 verify widths)
     /// A token more, of a token alone, where it is not measured: the step of the policy's shape (draft_policy.cpp).
     static constexpr double kUnmeasured = 0.35;
 
     Gate gate;
+
+    /// Reset per-request acceptance calibration and round state for a new request on the SAME loaded engine,
+    /// while preserving fresh learned verify latencies (`ms_[]`), draft latency (`ask_ms_`), prefetched wait EMA
+    /// (`prefetched_wait_ms_`), and warmed positive `gate` state so sequential solo requests do not re-learn cold.
+    void soft_reset_for_request() {
+        const bool ask_ok = fresh(asked_at_) && ask_ms_ > 0.0;
+        const bool pref_ok = fresh(prefetched_at_);
+        bool t_ok[spec::DraftPolicy::kMaxT + 1] = {};
+        bool have_timing = ask_ok || pref_ok;
+        for (int t = 1; t <= spec::DraftPolicy::kMaxT; ++t) {
+            t_ok[t] = (t == 1 ? (at_[1] > 0) : knows(t)) && ms_[t] > 0.0;
+            if (t_ok[t]) have_timing = true;
+        }
+        round_ = have_timing ? 1 : 0;
+        for (int t = 1; t <= spec::DraftPolicy::kMaxT; ++t) {
+            if (t_ok[t]) {
+                at_[t] = 1;
+            } else {
+                at_[t] = 0;
+                ms_[t] = 0.0;
+            }
+        }
+        if (ask_ok) {
+            asked_at_ = 1;
+        } else {
+            asked_at_ = 0;
+            ask_ms_ = 0.0;
+        }
+        if (pref_ok) {
+            prefetched_at_ = 1;
+        } else {
+            prefetched_at_ = 0;
+            prefetched_wait_ms_ = 0.0;
+        }
+        prev_ask_ms_ = ask_ms_;
+        prev_asked_at_ = asked_at_;
+        prev_prefetched_wait_ms_ = prefetched_wait_ms_;
+        prev_prefetched_at_ = prefetched_at_;
+        for (int i = 0; i < kMaxD; ++i) {
+            pred_sum_[i] = 0.0;
+            acc_sum_[i] = 0.0;
+            last_p_[i] = 0.0f;
+        }
+        last_n_ = 0;
+        mtp_adapt_.reset();
+        mtp_cum_ = 1.0f;
+        asked_ = 0;
+        round_ask_ms_ = 0.0;
+        sure_ = tokens_ = 1.0;
+        more_ = kUnmeasured;
+        if (at_once_ && gate.pays && gate.seen[1] > 0) {
+            gate.rounds = 0;
+        } else {
+            gate = Gate{};
+        }
+    }
 
     /// A round begins.  `blocks`: the block may be asked in it.  `at_once`: the first draft call makes the whole
     /// block's guesses and the later ones only read them.  Returns whether it is asked at all.
@@ -160,10 +321,22 @@ public:
         round_ask_ms_ = 0.0;
         prev_ask_ms_ = ask_ms_;
         prev_asked_at_ = asked_at_;
+        prev_prefetched_wait_ms_ = prefetched_wait_ms_;
+        prev_prefetched_at_ = prefetched_at_;
         sure_ = tokens_ = 1.0;
         mtp_cum_ = 1.0f;
         last_n_ = 0;
         one_ = (!fixed_ && at_[1]) ? ms_[1] : policy.cost_ms(1);   // a token alone is the measure, old or not
+        // For fast at-once block drafters (e.g. DFlash2 with ask_ms < 0.25 * one_) already beating single-token
+        // throughput, seed Gate's AR baseline from one_ instead of forcing two un-speculated AR probe rounds
+        // (~44 ms) on rounds 25-26 of short generations. Periodic 96-round probes and slow-drafter gating stay intact.
+        if (blocks && !fixed_ && at_once_ && gate.seen[0] == 0 && gate.seen[1] >= 24 &&
+            fresh(asked_at_) && ask_ms_ > 0.0 && one_ > 0.0 && ask_ms_ < 0.25 * one_ &&
+            gate.tokens[1] > 0.0 && gate.ms[1] > 0.0 && gate.tokens[1] * one_ > 1.05 * gate.ms[1]) {
+            gate.seen[0] = 2;
+            gate.tokens[0] = 2.0;
+            gate.ms[0] = 2.0 * one_;
+        }
         return blocks && (fixed_ || gate.ask());
     }
 
@@ -199,8 +372,11 @@ public:
     /// AngelSpec D-cut: given an at-once block drafter's n draft probabilities p[0..n-1] (computed in `ask_ms` ms, or
     /// 0 when fused into the prior verify pass), choose the verification depth k in [0, n] maximizing expected
     /// tokens / ms using online per-position confidence calibration and measured verify latencies.
-    int choose_block(const float* p, int n, double ask_ms) {
-        n = std::clamp(n, 0, kMaxD);
+    /// Optional `conf_cut > 0` caps candidate depths via `df2_conf_cap(p, n, conf_cut)`.
+    /// When `prefetched` is true and a fresh fused-wait EMA is available, uses the real exposed prefetched wait
+    /// (`>= 0.2 ms`) as `ask_base` instead of standalone `ask_ms_` so async overlap does not over-bias toward wide k.
+    int choose_block(const float* p, int n, double ask_ms, float conf_cut = 0.0f, bool prefetched = false) {
+        n = p ? std::clamp(n, 0, kMaxD) : 0;
         round_ask_ms_ += ask_ms;
         if (!fixed_) {
             if (ask_ms > 0.0) {
@@ -215,10 +391,16 @@ public:
         last_n_ = n;
         if (n <= 0) return 0;
         if (dcut_force_max()) return n;
+        const int cap = (conf_cut > 0.0f) ? df2_conf_cap(p, n, conf_cut) : n;
+        if (cap <= 0) return 0;
 
         // Estimate marginal verify cost per extra token from fresh measured latencies
         const double step = fixed_ ? (0.25 * one_) : estimate_step_ms(n + 1);
-        const double ask_base = (!fixed_ && fresh(asked_at_)) ? ask_ms_ : 0.0;
+        const double ask_base = fixed_
+                                    ? 0.0
+                                    : (prefetched && fresh(prefetched_at_))
+                                          ? std::max(0.2, prefetched_wait_ms_)
+                                          : (fresh(asked_at_) ? ask_ms_ : 0.0);
         auto cost_for = [&](int t) -> double {
             if (t <= 1) return ask_base + one_;
             if (!fixed_ && knows(t)) return ask_base + ms_[t];
@@ -251,7 +433,7 @@ public:
         double best_rate = 1.0 / std::max(1e-6, cost_for(1));
         double joint = 1.0;
         double exp_tok = 1.0;
-        for (int k = 1; k <= n; ++k) {
+        for (int k = 1; k <= cap; ++k) {
             const double pk = std::clamp(double(p[k - 1]) * cal(k - 1), 0.0, 0.995);
             joint *= pk;
             exp_tok += joint;
@@ -270,8 +452,8 @@ public:
         for (int i = 0; i < tested; ++i) {
             const double q = std::clamp(double(last_p_[i]), 0.01, 0.999);
             const double y = i < right ? 1.0 : 0.0;
-            pred_sum_[i] = pred_sum_[i] * 0.95 + q;
-            acc_sum_[i] = acc_sum_[i] * 0.95 + y;
+            pred_sum_[i] = pred_sum_[i] * 0.92 + q;
+            acc_sum_[i] = acc_sum_[i] * 0.92 + y;
         }
     }
 
@@ -386,12 +568,32 @@ public:
         return on;
     }
 
+    /// Test-only runtime override for dcut_force_max(): -1 = env, 0 = off, 1 = on.
+    static void set_dcut_force_max_for_test(int mode) noexcept { dcut_force_max_override_() = mode; }
+
     static bool dcut_force_max() {
+        const int ov = dcut_force_max_override_();
+        if (ov >= 0) return ov != 0;
         static const bool force_max = [] {
             const char* v = std::getenv("STRATA_POLY_DCUT_FORCE_MAX");
             return v && v[0] == '1';
         }();
         return force_max;
+    }
+
+    /// Record actual host wait time spent finishing an async fused draft (e.g. async finish_fused_draft)
+    /// without perturbing ask_ms_ (which tracks full standalone draft latency). Updates prefetched_wait_ms_ EMA.
+    void add_fused_wait_ms(double ms) {
+        if (ms > 0.0) round_ask_ms_ += ms;
+        if (!fixed_) {
+            const double w = std::max(0.0, ms);
+            prefetched_wait_ms_ =
+                fresh(prefetched_at_)
+                    ? prefetched_wait_ms_ +
+                          0.15 * (std::min(w, std::max(2.0 * prefetched_wait_ms_, 4.0)) - prefetched_wait_ms_)
+                    : w;
+            prefetched_at_ = round_;
+        }
     }
 
     /// The round is over: a window of t tokens wrote `wrote` of them in `ms`.  Returns the time as it counts,
@@ -403,12 +605,15 @@ public:
         if (recorded || warmup) {
             ask_ms_ = prev_ask_ms_;
             asked_at_ = prev_asked_at_;
+            prefetched_wait_ms_ = prev_prefetched_wait_ms_;
+            prefetched_at_ = prev_prefetched_at_;
             return 0.0;
         }
         if (fixed_) return ms;
         t = std::clamp(t, 1, spec::DraftPolicy::kMaxT);
-        // ms_[t] tracks verify time without draft time so fused single-sync drafts do not inflate marginal verify cost
-        const double fused_draft_ms = (fused && fresh(asked_at_)) ? ask_ms_ : 0.0;
+        // ms_[t] tracks verify time without draft time so fused single-sync drafts do not inflate marginal verify cost.
+        // Never double-subtract when this round already ran an explicit draft (round_ask_ms_ > 0).
+        const double fused_draft_ms = (fused && round_ask_ms_ <= 0.0 && fresh(asked_at_)) ? ask_ms_ : 0.0;
         const double vms = std::max(0.0, ms - round_ask_ms_ - fused_draft_ms);
         const double sample = knows(t) ? std::min(vms, 2.0 * ms_[t]) : vms;
         ms_[t] = knows(t) ? ms_[t] + 0.1 * (sample - ms_[t]) : sample;
@@ -423,10 +628,24 @@ public:
     }
 
 private:
+    static int& dcut_force_max_override_() noexcept {
+        static int mode = -1;
+        return mode;
+    }
     static constexpr int kMaxD = spec::DraftPolicy::kMaxT;
-    bool fresh(long long at) const { return at && round_ - at <= kFresh; }
+    bool fresh(long long at) const { return at && round_ - at <= (at_once_ ? kFreshAtOnce : kFresh); }
     bool knows(int t) const { return t >= 1 && t <= spec::DraftPolicy::kMaxT && fresh(at_[t]); }
-    double cal(int i) const { return std::clamp((acc_sum_[i] + 8.0) / (pred_sum_[i] + 8.0), 0.75, 1.15); }
+    double cal(int i) const {
+        // Empirical-Bayes pooled shrinkage: tail positions with few observations inherit overall
+        // drafter over/under-confidence from observed positions, adapting rapidly on short generations.
+        double tot_acc = 0.0, tot_pred = 0.0;
+        for (int j = 0; j < kMaxD; ++j) {
+            tot_acc += acc_sum_[j];
+            tot_pred += pred_sum_[j];
+        }
+        const double g_cal = (tot_acc + 4.0) / (tot_pred + 4.0);
+        return std::clamp((acc_sum_[i] + 4.0 * g_cal) / (pred_sum_[i] + 4.0), 0.55, 1.15);
+    }
     double estimate_step_ms(int max_t) const {
         int hi = -1;
         for (int t = std::min(max_t, spec::DraftPolicy::kMaxT); t >= 2; --t)
@@ -459,6 +678,8 @@ private:
     long long at_[spec::DraftPolicy::kMaxT + 1] = {};   // the round that time is of; 0: none yet
     double ask_ms_ = 0.0, prev_ask_ms_ = 0.0;        // what one guess (or block) takes
     long long asked_at_ = 0, prev_asked_at_ = 0;
+    double prefetched_wait_ms_ = 0.0, prev_prefetched_wait_ms_ = 0.0;
+    long long prefetched_at_ = 0, prev_prefetched_at_ = 0;
     bool measured_ = false;                          // some round's time is known: asking can be weighed against it
     // online per-position calibration for AngelSpec D-cut
     double pred_sum_[kMaxD] = {};

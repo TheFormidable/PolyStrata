@@ -6,6 +6,7 @@
 
 namespace strata::kernels {
 struct NativeMmvqMany;
+struct MmvqSlots;
 }
 
 namespace strata::poly {
@@ -121,6 +122,10 @@ enum PlanarQ8K8Mode : int {
 /// Parse STRATA_METAL_PLANAR_Q8_K8: unset/"0"/"off"/"false"/"no"/invalid -> 0, "hc" -> 1, "dense" -> 2, "1"/"all" -> 3, "dense_narrow"/"narrow" -> 4.
 int metal_planar_q8_k8_mode() noexcept;
 
+/// Returns true iff STRATA_METAL_PLANAR_Q8_K8 is explicitly set to a falsy/off value (e.g. "0"/"off"/"false"/"no"),
+/// disabling all TileQ8_0_K8 repacking including hc_* GR weights.
+bool metal_planar_q8_k8_explicit_off() noexcept;
+
 /// Load-time mutual exclusion guard for TileQ8_0_K8 environment compatibility
 /// (checks !metal_optimize, has_dense_requant, and STRATA_METAL_PLANAR_Q8=1, independent of STRATA_METAL_PLANAR_Q8_K8 mode).
 bool metal_planar_q8_k8_env_allowed(bool metal_optimize, bool has_dense_requant, bool warn = true) noexcept;
@@ -196,6 +201,14 @@ void planar_q6_n8_ids_q8_1(const void* const* table, const int32_t* ids, uint64_
                            const void* x_q8_1, size_t x_stride, int x_every,
                            float* y, size_t y_stride, int count, int ni, int no,
                            void* stream, bool fast_math = false);
+
+/// Pure-MSL TileQ6K_N8 GEMV reading Q8_1 activations (for native_mmvq / rows >= 1 fallback).
+void planar_q6_n8_mmvq(const void* w_n8, const void* x_q8_1, float* y, int ni, int no, int rows,
+                       void* stream, bool fast_math = false);
+
+/// Pure-MSL TileQ6K_N8 multi-slot GEMV reading Q8_1 activations (count=1..8 independent slots in one dispatch).
+void planar_q6_n8_mmvq_slots(const kernels::MmvqSlots& a, int count, int ni, int no,
+                             void* stream, bool fast_math = false);
 
 /// Convenience FP32-input wrappers (convert small 1..32 row activations to FP16, then dispatch
 /// planar_q6_n8_gemm_f16[_indexed]). Reuses metal_dense_a10_to_half when available, else tiny stream ring.

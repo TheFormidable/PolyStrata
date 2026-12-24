@@ -30,6 +30,7 @@ BACKENDS = {
     "qwen35moe": "qwen35moe",
     "qwen35": "qwen35",
     "clover_moe": "clover_moe",
+    "qwen3next": "qwen3next",   # Qwen3-Next 80B-A3B: Qwen35's layers from a file with one fused beta/alpha (qwen3next.cpp)
     "gemma4": "gemma4",
     "deepseek4": "deepseek4",
     "lfm2moe": "lfm2moe",

@@ -8,9 +8,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <random>
 
 using strata::poly::Guesses;
+using strata::poly::df2_conf_cap;
+using strata::poly::is_stream_warmup_round;
+using strata::poly::kStreamWarmupMaxRounds;
+using strata::poly::parse_df2_conf_cut_env;
+using strata::poly::parse_stream_warmup_rounds_env;
+using strata::poly::resolve_df2_conf_cut_auto;
 using strata::spec::DraftPolicy;
 
 namespace {
@@ -221,6 +228,325 @@ int main() {
         check(std::fabs(g.estimate_window_ms(5) - est_before) < 1e-6,
               "cold-swap warmup burst leaves verify/ask latency estimates untouched",
               g.estimate_window_ms(5) - est_before);
+    }
+
+    // DFlash2 cumulative confidence cutoff helpers (df2_conf_cap, resolve_df2_conf_cut_auto, parse_df2_conf_cut_env).
+    {
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float inf = std::numeric_limits<float>::infinity();
+        const float p4[4] = {0.95f, 0.85f, 0.70f, 0.55f};
+        check(df2_conf_cap(p4, 4, 0.0f) == 4, "df2_conf_cap: 0.0f returns n", df2_conf_cap(p4, 4, 0.0f));
+        check(df2_conf_cap(p4, 4, -0.5f) == 4, "df2_conf_cap: negative cutoff returns n", df2_conf_cap(p4, 4, -0.5f));
+        check(df2_conf_cap(p4, 4, qnan) == 4, "df2_conf_cap: NaN cutoff returns n", df2_conf_cap(p4, 4, qnan));
+        check(df2_conf_cap(p4, 4, inf) == 4, "df2_conf_cap: +Inf cutoff returns n", df2_conf_cap(p4, 4, inf));
+        // Cumulative products: 0.95, 0.8075, 0.56525, 0.3108875
+        check(df2_conf_cap(p4, 4, 0.50f) == 3, "df2_conf_cap: [0.95,0.85,0.70,0.55] @ 0.50 -> 3",
+              df2_conf_cap(p4, 4, 0.50f));
+        check(df2_conf_cap(p4, 4, 0.80f) == 2, "df2_conf_cap: [0.95,0.85,0.70,0.55] @ 0.80 -> 2",
+              df2_conf_cap(p4, 4, 0.80f));
+        check(df2_conf_cap(p4, 4, 0.96f) == 0, "df2_conf_cap: [0.95,0.85,0.70,0.55] @ 0.96 -> 0",
+              df2_conf_cap(p4, 4, 0.96f));
+        const float p_exact[3] = {1.0f, 1.0f, 0.99f};
+        check(df2_conf_cap(p_exact, 3, 1.0f) == 2, "df2_conf_cap: exact 1.0 cutoff keeps 1.0 prefix",
+              df2_conf_cap(p_exact, 3, 1.0f));
+
+        // Hostile inputs: nullptr, n<=0, NaN, -Inf, +Inf, negative, zero, >1.0 clamping
+        check(df2_conf_cap(nullptr, 4, 0.50f) == 0, "df2_conf_cap: nullptr returns 0",
+              df2_conf_cap(nullptr, 4, 0.50f));
+        check(df2_conf_cap(p4, 0, 0.50f) == 0, "df2_conf_cap: n=0 returns 0", df2_conf_cap(p4, 0, 0.50f));
+        check(df2_conf_cap(p4, -3, 0.50f) == 0, "df2_conf_cap: n<0 returns 0", df2_conf_cap(p4, -3, 0.50f));
+        const float p_nan[3] = {0.95f, qnan, 0.95f};
+        const float p_ninf[3] = {0.95f, -inf, 0.95f};
+        const float p_pinf[3] = {0.95f, inf, 0.95f};
+        const float p_neg[3] = {0.95f, -0.5f, 0.95f};
+        const float p_zero[3] = {0.95f, 0.0f, 0.95f};
+        const float p_over[3] = {1.5f, 0.60f, 0.60f};   // clamped: 1.0, 0.60, 0.36
+        check(df2_conf_cap(p_nan, 3, 0.50f) == 1, "df2_conf_cap: breaks on NaN probability",
+              df2_conf_cap(p_nan, 3, 0.50f));
+        check(df2_conf_cap(p_ninf, 3, 0.50f) == 1, "df2_conf_cap: breaks on -Inf probability",
+              df2_conf_cap(p_ninf, 3, 0.50f));
+        check(df2_conf_cap(p_pinf, 3, 0.50f) == 1, "df2_conf_cap: breaks on +Inf probability",
+              df2_conf_cap(p_pinf, 3, 0.50f));
+        check(df2_conf_cap(p_neg, 3, 0.50f) == 1, "df2_conf_cap: breaks on negative probability",
+              df2_conf_cap(p_neg, 3, 0.50f));
+        check(df2_conf_cap(p_zero, 3, 0.50f) == 1, "df2_conf_cap: breaks on zero probability",
+              df2_conf_cap(p_zero, 3, 0.50f));
+        check(df2_conf_cap(p_over, 3, 0.50f) == 2, "df2_conf_cap: clamps p>1.0 to 1.0",
+              df2_conf_cap(p_over, 3, 0.50f));
+
+        // Hardware-tier auto thresholds
+        check(std::fabs(resolve_df2_conf_cut_auto(10, false) - 0.55f) < 1e-6f,
+              "resolve_df2_conf_cut_auto: !all_cached (10 cores) -> 0.55",
+              resolve_df2_conf_cut_auto(10, false));
+        check(std::fabs(resolve_df2_conf_cut_auto(64, false) - 0.55f) < 1e-6f,
+              "resolve_df2_conf_cut_auto: !all_cached (64 cores) -> 0.55",
+              resolve_df2_conf_cut_auto(64, false));
+        check(std::fabs(resolve_df2_conf_cut_auto(0, false) - 0.55f) < 1e-6f,
+              "resolve_df2_conf_cut_auto: !all_cached (non-Metal) -> 0.55",
+              resolve_df2_conf_cut_auto(0, false));
+        check(std::fabs(resolve_df2_conf_cut_auto(10, true) - 0.50f) < 1e-6f,
+              "resolve_df2_conf_cut_auto: 10 cores all_cached -> 0.50",
+              resolve_df2_conf_cut_auto(10, true));
+        check(std::fabs(resolve_df2_conf_cut_auto(20, true) - 0.50f) < 1e-6f,
+              "resolve_df2_conf_cut_auto: 20 cores all_cached -> 0.50",
+              resolve_df2_conf_cut_auto(20, true));
+        check(std::fabs(resolve_df2_conf_cut_auto(24, true) - 0.50f) < 1e-6f,
+              "resolve_df2_conf_cut_auto: 24 cores all_cached -> 0.50",
+              resolve_df2_conf_cut_auto(24, true));
+        check(std::fabs(resolve_df2_conf_cut_auto(32, true) - 0.35f) < 1e-6f,
+              "resolve_df2_conf_cut_auto: 32 cores all_cached -> 0.35",
+              resolve_df2_conf_cut_auto(32, true));
+        check(std::fabs(resolve_df2_conf_cut_auto(40, true) - 0.35f) < 1e-6f,
+              "resolve_df2_conf_cut_auto: 40 cores all_cached -> 0.35",
+              resolve_df2_conf_cut_auto(40, true));
+        check(resolve_df2_conf_cut_auto(64, true) == 0.0f,
+              "resolve_df2_conf_cut_auto: 64 cores all_cached -> 0.0",
+              resolve_df2_conf_cut_auto(64, true));
+        check(resolve_df2_conf_cut_auto(0, true) == 0.0f,
+              "resolve_df2_conf_cut_auto: 0 cores all_cached -> 0.0",
+              resolve_df2_conf_cut_auto(0, true));
+
+        // Env parsing helper
+        bool ok = false;
+        check(parse_df2_conf_cut_env(nullptr, &ok) == 0.0f && ok, "parse_df2_conf_cut_env: nullptr -> off", ok);
+        check(parse_df2_conf_cut_env("", &ok) == 0.0f && ok, "parse_df2_conf_cut_env: empty -> off", ok);
+        check(parse_df2_conf_cut_env("  \t ", &ok) == 0.0f && ok, "parse_df2_conf_cut_env: whitespace -> off", ok);
+        check(parse_df2_conf_cut_env("0", &ok) == 0.0f && ok, "parse_df2_conf_cut_env: 0 -> off", ok);
+        check(parse_df2_conf_cut_env("0.0", &ok) == 0.0f && ok, "parse_df2_conf_cut_env: 0.0 -> off", ok);
+        check(parse_df2_conf_cut_env("OFF", &ok) == 0.0f && ok, "parse_df2_conf_cut_env: OFF -> off", ok);
+        check(parse_df2_conf_cut_env("false", &ok) == 0.0f && ok, "parse_df2_conf_cut_env: false -> off", ok);
+        check(parse_df2_conf_cut_env("No", &ok) == 0.0f && ok, "parse_df2_conf_cut_env: No -> off", ok);
+        check(parse_df2_conf_cut_env("auto", &ok) == -1.0f && ok, "parse_df2_conf_cut_env: auto -> -1", ok);
+        check(parse_df2_conf_cut_env("AUTO", &ok) == -1.0f && ok, "parse_df2_conf_cut_env: AUTO -> -1", ok);
+        check(parse_df2_conf_cut_env("On", &ok) == -1.0f && ok, "parse_df2_conf_cut_env: On -> -1", ok);
+        check(parse_df2_conf_cut_env("TRUE", &ok) == -1.0f && ok, "parse_df2_conf_cut_env: TRUE -> -1", ok);
+        check(parse_df2_conf_cut_env("yes", &ok) == -1.0f && ok, "parse_df2_conf_cut_env: yes -> -1", ok);
+        check(std::fabs(parse_df2_conf_cut_env(" 0.55 ", &ok) - 0.55f) < 1e-6f && ok,
+              "parse_df2_conf_cut_env: 0.55 -> 0.55", ok);
+        check(std::fabs(parse_df2_conf_cut_env("1.0", &ok) - 1.0f) < 1e-6f && ok,
+              "parse_df2_conf_cut_env: 1.0 -> 1.0", ok);
+        check(parse_df2_conf_cut_env("-0.5", &ok) == 0.0f && !ok, "parse_df2_conf_cut_env: negative fails closed", ok);
+        check(parse_df2_conf_cut_env("-0", &ok) == 0.0f && !ok, "parse_df2_conf_cut_env: -0 fails closed", ok);
+        check(parse_df2_conf_cut_env("1.5", &ok) == 0.0f && !ok, "parse_df2_conf_cut_env: >1 fails closed", ok);
+        check(parse_df2_conf_cut_env("nan", &ok) == 0.0f && !ok, "parse_df2_conf_cut_env: nan fails closed", ok);
+        check(parse_df2_conf_cut_env("inf", &ok) == 0.0f && !ok, "parse_df2_conf_cut_env: inf fails closed", ok);
+        check(parse_df2_conf_cut_env("0.5abc", &ok) == 0.0f && !ok, "parse_df2_conf_cut_env: trailing garbage fails", ok);
+        check(parse_df2_conf_cut_env("bogus", &ok) == 0.0f && !ok, "parse_df2_conf_cut_env: bogus fails closed", ok);
+    }
+
+    // Guesses::choose_block with conf_cut: identical to 3-arg call when 0.f, trims over-proposed tails when > 0.f,
+    // and preserves dcut_force_max override.
+    {
+        struct ForceMaxGuard {
+            ~ForceMaxGuard() { Guesses::set_dcut_force_max_for_test(-1); }
+        } guard;
+        Guesses::set_dcut_force_max_for_test(0);
+
+        const float probs[7] = {0.95f, 0.85f, 0.70f, 0.55f, 0.50f, 0.45f, 0.40f};
+        Guesses g_ref, g_zero, g_cut;
+        DraftPolicy pol_ref{8}, pol_zero{8}, pol_cut{8};
+        // Warm up with flat verify curve (step = 0.05) so unconstrained choose_block picks k > 3.
+        for (int r = 0; r < 20; ++r) {
+            (void) g_ref.begin(true, pol_ref, true);
+            (void) g_zero.begin(true, pol_zero, true);
+            (void) g_cut.begin(true, pol_cut, true);
+            const int k_ref = g_ref.choose_block(probs, 7, 1.5);
+            const int k_zero = g_zero.choose_block(probs, 7, 1.5, 0.0f);
+            const int k_cut = g_cut.choose_block(probs, 7, 1.5, 0.50f);
+            check(k_zero == k_ref, "choose_block(conf_cut=0.0f) matches 3-arg call", k_zero - k_ref);
+            check(k_cut <= 3, "choose_block(conf_cut=0.50f) caps depth at df2_conf_cap=3", k_cut);
+            if (r >= 5) {
+                check(k_ref > 3, "unconstrained choose_block keeps >3 on flat verify curve", k_ref);
+                check(k_cut < k_ref, "conf_cut=0.50f trims over-proposed tail vs unconstrained", k_ref - k_cut);
+            }
+            const double ms_ref = 10.0 * (1.0 + 0.05 * double(k_ref)) + 1.5;
+            const double ms_cut = 10.0 * (1.0 + 0.05 * double(k_cut)) + 1.5;
+            g_ref.observe_block(k_ref, std::min(k_ref, 2));
+            g_zero.observe_block(k_zero, std::min(k_zero, 2));
+            g_cut.observe_block(k_cut, std::min(k_cut, 2));
+            g_ref.end(1 + k_ref, 1 + std::min(k_ref, 2), ms_ref, false);
+            g_zero.end(1 + k_zero, 1 + std::min(k_zero, 2), ms_ref, false);
+            g_cut.end(1 + k_cut, 1 + std::min(k_cut, 2), ms_cut, false);
+        }
+
+        // Cutoff > p[0] returns 0 cleanly.
+        (void) g_cut.begin(true, pol_cut, true);
+        const int k_none = g_cut.choose_block(probs, 7, 1.5, 0.99f);
+        check(k_none == 0, "choose_block(conf_cut=0.99f > p[0]) returns 0", k_none);
+
+        // dcut_force_max overrides conf_cut.
+        Guesses::set_dcut_force_max_for_test(1);
+        (void) g_cut.begin(true, pol_cut, true);
+        const int k_forced = g_cut.choose_block(probs, 7, 1.5, 0.99f);
+        check(k_forced == 7, "dcut_force_max overrides conf_cut and returns n", k_forced);
+    }
+
+    // soft_reset_for_request(), add_fused_wait_ms(), prefetched choose_block(), and end() no-double-subtract guard.
+    {
+        Guesses g;
+        DraftPolicy pol{8};
+        const float probs[4] = {0.92f, 0.85f, 0.78f, 0.70f};
+        for (int r = 0; r < 10; ++r) {
+            (void) g.begin(true, pol, true);
+            (void) g.choose_block(probs, 4, 2.0);
+            g.observe_block(4, 3);
+            g.end(5, 4, 14.0, false);
+        }
+        // Async fused wait updates prefetched wait without perturbing standalone ask_ms_.
+        const double ask_before = g.ask_ms();
+        (void) g.begin(true, pol, true);
+        g.add_fused_wait_ms(0.6);
+        check(std::fabs(g.ask_ms() - ask_before) < 1e-9,
+              "add_fused_wait_ms does not perturb standalone ask_ms", g.ask_ms() - ask_before);
+        const int k_pref = g.choose_block(probs, 4, 0.0, 0.0f, /*prefetched=*/true);
+        check(k_pref >= 0 && k_pref <= 4, "choose_block(prefetched=true) returns valid depth", k_pref);
+        // Verify recorded=true rolls back prefetched wait cleanly without crashing or NaN.
+        const double ms_rec = g.end(1 + k_pref, 1, 200.0, /*recorded=*/true);
+        check(ms_rec == 0.0, "recorded round returns 0.0 after add_fused_wait_ms", ms_rec);
+        // Normal round with both explicit round_ask_ms_ > 0 and fused=true must not double-subtract ask_ms_.
+        (void) g.begin(true, pol, true);
+        g.add_fused_wait_ms(0.5);
+        (void) g.choose_block(probs, 4, 0.0, 0.0f, /*prefetched=*/true);
+        g.end(5, 4, 14.0, false, /*fused=*/true);
+        const double est5_before = g.estimate_window_ms(5);
+        // soft_reset_for_request preserves fresh verify/ask timings and positive gate across sequential requests.
+        g.soft_reset_for_request();
+        check(g.has_ask_ms() && std::fabs(g.ask_ms() - ask_before) < 1e-6,
+              "soft_reset_for_request preserves fresh ask_ms", g.ask_ms());
+        check(std::fabs(g.estimate_window_ms(5) - est5_before) < 1e-6,
+              "soft_reset_for_request preserves learned window latency", g.estimate_window_ms(5) - est5_before);
+        check(g.gate.pays && g.gate.rounds == 0,
+              "soft_reset_for_request keeps warmed positive gate and resets gate.rounds", g.gate.rounds);
+    }
+
+    // Opt-in Metal partial-cache streaming warmup round cap (parse_stream_warmup_rounds_env, is_stream_warmup_round).
+    {
+        check(parse_stream_warmup_rounds_env(nullptr) == 0, "parse_stream_warmup_rounds_env: nullptr -> 0",
+              parse_stream_warmup_rounds_env(nullptr));
+        check(parse_stream_warmup_rounds_env("") == 0, "parse_stream_warmup_rounds_env: empty -> 0",
+              parse_stream_warmup_rounds_env(""));
+        check(parse_stream_warmup_rounds_env("0") == 0, "parse_stream_warmup_rounds_env: 0 -> 0",
+              parse_stream_warmup_rounds_env("0"));
+        check(parse_stream_warmup_rounds_env("000") == 0, "parse_stream_warmup_rounds_env: 000 -> 0",
+              parse_stream_warmup_rounds_env("000"));
+        check(parse_stream_warmup_rounds_env("-1") == 0, "parse_stream_warmup_rounds_env: -1 -> 0",
+              parse_stream_warmup_rounds_env("-1"));
+        check(parse_stream_warmup_rounds_env("+4") == 0, "parse_stream_warmup_rounds_env: +4 -> 0",
+              parse_stream_warmup_rounds_env("+4"));
+        check(parse_stream_warmup_rounds_env(" 4") == 0, "parse_stream_warmup_rounds_env: leading space -> 0",
+              parse_stream_warmup_rounds_env(" 4"));
+        check(parse_stream_warmup_rounds_env("4 ") == 0, "parse_stream_warmup_rounds_env: trailing space -> 0",
+              parse_stream_warmup_rounds_env("4 "));
+        check(parse_stream_warmup_rounds_env("4abc") == 0, "parse_stream_warmup_rounds_env: 4abc -> 0",
+              parse_stream_warmup_rounds_env("4abc"));
+        check(parse_stream_warmup_rounds_env("abc") == 0, "parse_stream_warmup_rounds_env: abc -> 0",
+              parse_stream_warmup_rounds_env("abc"));
+        check(parse_stream_warmup_rounds_env("1") == 1, "parse_stream_warmup_rounds_env: 1 -> 1",
+              parse_stream_warmup_rounds_env("1"));
+        check(parse_stream_warmup_rounds_env("04") == 4, "parse_stream_warmup_rounds_env: 04 -> 4",
+              parse_stream_warmup_rounds_env("04"));
+        check(parse_stream_warmup_rounds_env("4") == 4, "parse_stream_warmup_rounds_env: 4 -> 4",
+              parse_stream_warmup_rounds_env("4"));
+        check(parse_stream_warmup_rounds_env("64") == kStreamWarmupMaxRounds,
+              "parse_stream_warmup_rounds_env: 64 -> kStreamWarmupMaxRounds",
+              parse_stream_warmup_rounds_env("64"));
+        check(parse_stream_warmup_rounds_env("65") == kStreamWarmupMaxRounds,
+              "parse_stream_warmup_rounds_env: 65 clamps to kStreamWarmupMaxRounds",
+              parse_stream_warmup_rounds_env("65"));
+        check(parse_stream_warmup_rounds_env("999999999999999999999999") == kStreamWarmupMaxRounds,
+              "parse_stream_warmup_rounds_env: huge digit string clamps without overflow",
+              parse_stream_warmup_rounds_env("999999999999999999999999"));
+        check(parse_stream_warmup_rounds_env("999999999999999999999999x") == 0,
+              "parse_stream_warmup_rounds_env: huge digit string with trailing non-digit -> 0",
+              parse_stream_warmup_rounds_env("999999999999999999999999x"));
+
+        // Default-OFF (warmup_rounds == 0): matches swaps_now > swaps0 regardless of all_cached or decode_step.
+        for (bool all_cached : {false, true}) {
+            for (int64_t step : {int64_t{1}, int64_t{4}, int64_t{5}, int64_t{100}}) {
+                check(!is_stream_warmup_round(0, all_cached, step, 10, 10),
+                      "is_stream_warmup_round(0): swaps_now == swaps0 -> false", (double) step);
+                check(is_stream_warmup_round(0, all_cached, step, 11, 10),
+                      "is_stream_warmup_round(0): swaps_now > swaps0 -> true", (double) step);
+            }
+        }
+
+        // all_cached == true with warmup_rounds == 4: still matches swaps_now > swaps0.
+        for (int64_t step : {int64_t{1}, int64_t{4}, int64_t{5}, int64_t{20}}) {
+            check(!is_stream_warmup_round(4, true, step, 10, 10),
+                  "is_stream_warmup_round(4, all_cached): swaps_now == swaps0 -> false", (double) step);
+            check(is_stream_warmup_round(4, true, step, 12, 10),
+                  "is_stream_warmup_round(4, all_cached): swaps_now > swaps0 -> true", (double) step);
+        }
+
+        // all_cached == false with warmup_rounds == 4: step <= 4 -> true (even without swaps),
+        // step >= 5 -> false (even with swaps), and multi-request reset (step == 1) -> true again.
+        for (int64_t step = 1; step <= 4; ++step) {
+            check(is_stream_warmup_round(4, false, step, 10, 10),
+                  "is_stream_warmup_round(4, partial): step <= 4 -> true even when swaps unchanged", (double) step);
+            check(is_stream_warmup_round(4, false, step, 18, 10),
+                  "is_stream_warmup_round(4, partial): step <= 4 -> true when swaps increased", (double) step);
+        }
+        for (int64_t step : {int64_t{5}, int64_t{6}, int64_t{20}}) {
+            check(!is_stream_warmup_round(4, false, step, 10, 10),
+                  "is_stream_warmup_round(4, partial): step >= 5 -> false when swaps unchanged", (double) step);
+            check(!is_stream_warmup_round(4, false, step, 18, 10),
+                  "is_stream_warmup_round(4, partial): step >= 5 -> false even when swaps increased", (double) step);
+        }
+        check(is_stream_warmup_round(4, false, 1, 50, 50),
+              "is_stream_warmup_round(4, partial): next request reset decode_step=1 -> true", 1.0);
+
+        // Integration test with Guesses: 20 partial-cache rounds where cold experts swap every round.
+        struct ForceMaxGuard {
+            ~ForceMaxGuard() { Guesses::set_dcut_force_max_for_test(-1); }
+        } guard;
+        Guesses::set_dcut_force_max_for_test(0);
+
+        Guesses g_off, g_on;
+        DraftPolicy pol_off{8}, pol_on{8};
+        const float probs[4] = {0.90f, 0.72f, 0.58f, 0.48f};
+        int64_t swaps = 0;
+        int last_k_off = 0, last_k_on = 0;
+        for (int64_t step = 1; step <= 20; ++step) {
+            const int64_t swaps0 = swaps;
+            swaps += 12;   // continuous partial-cache expert swap churn every decode step
+
+            (void) g_off.begin(true, pol_off, true);
+            (void) g_on.begin(true, pol_on, true);
+            const int k_off = g_off.choose_block(probs, 4, 2.0);
+            const int k_on = g_on.choose_block(probs, 4, 2.0);
+            last_k_off = k_off;
+            last_k_on = k_on;
+
+            // Steep partial-cache verify curve: 20 ms base + 18 ms per extra draft token, plus 2 ms draft cost.
+            const double ms_off = 20.0 + 18.0 * double(k_off) + 2.0;
+            const double ms_on = 20.0 + 18.0 * double(k_on) + 2.0;
+            const bool wu_off = is_stream_warmup_round(0, false, step, swaps, swaps0);
+            const bool wu_on = is_stream_warmup_round(4, false, step, swaps, swaps0);
+
+            const double counted_off = g_off.end(1 + k_off, 1 + std::min(k_off, 1), ms_off, false, false, wu_off);
+            const double counted_on = g_on.end(1 + k_on, 1 + std::min(k_on, 1), ms_on, false, false, wu_on);
+            pol_off.observe(false, 1 + k_off, std::min(k_off, 1), 0, counted_off);
+            pol_on.observe(false, 1 + k_on, std::min(k_on, 1), 0, counted_on);
+
+            check(counted_off == 0.0, "partial-cache warmup=0: Guesses::end() returns 0.0 every round", counted_off);
+            check(!g_off.has_ask_ms(), "partial-cache warmup=0: ask_ms_ remains unpopulated", g_off.ask_ms());
+            if (step <= 4) {
+                check(counted_on == 0.0, "partial-cache warmup=4: rounds 1..4 return 0.0", counted_on);
+                check(!g_on.has_ask_ms(), "partial-cache warmup=4: rounds 1..4 do not populate ask_ms_", g_on.ask_ms());
+            } else {
+                check(counted_on > 0.0, "partial-cache warmup=4: rounds 5..20 record non-zero latency", counted_on);
+                check(g_on.has_ask_ms(), "partial-cache warmup=4: rounds 5..20 populate ask_ms_", g_on.ask_ms());
+            }
+        }
+        check(g_on.estimate_window_ms(5) > 50.0,
+              "partial-cache warmup=4: learned window latency reflects real streaming verify cost",
+              g_on.estimate_window_ms(5));
+        check(g_off.estimate_window_ms(5) < 5.0,
+              "partial-cache warmup=0: blinded Guesses stays stuck at uncalibrated prior",
+              g_off.estimate_window_ms(5));
+        check(last_k_on < last_k_off,
+              "partial-cache warmup=4: choose_block adapts to steep learned verify curve vs blinded default",
+              double(last_k_off - last_k_on));
     }
     std::printf("guesses_test: %d checks passed\n", checks);
     return 0;

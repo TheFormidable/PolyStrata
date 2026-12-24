@@ -2,8 +2,13 @@
 #include "mmq.hpp"
 #include "runtime.hpp"
 #include "strata/poly/kernels.hpp"
+#include "temp_mmap_buf.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "strata/gpu/metal.hpp"
+#include "../../metal/src/poly/gr_mpp_i8.hpp"
+#include "../../metal/src/poly/hw_topo.hpp"
+#include "../../metal/src/poly/moe_mpp_a10.hpp"
+#include "../../metal/src/poly/quantized.hpp"
 #include <unistd.h>
 #endif
 
@@ -220,6 +225,435 @@ public:
         pool_sizes_.clear();
         views_.clear();
     }
+
+    void test_async_rank_prefix_monotonicity_and_validation() {
+        const auto pairs_bit_equal = [](const std::vector<SwapPair>& a, const std::vector<SwapPair>& b) {
+            if (a.size() != b.size()) return false;
+            for (size_t i = 0; i < a.size(); ++i) {
+                if (a[i].in_il != b[i].in_il || a[i].in_e != b[i].in_e || a[i].out_il != b[i].out_il ||
+                    a[i].out_e != b[i].out_e)
+                    return false;
+                if (std::memcmp(&a[i].gain, &b[i].gain, sizeof(float)) != 0) return false;
+            }
+            return true;
+        };
+        const auto build_resident = [&]() {
+            const size_t ne = (size_t) n_expert_;
+            std::vector<uint8_t> res(layers_.size() * ne, 0);
+            for (size_t il = 0; il < layers_.size(); ++il) {
+                if (layers_[il].trade < 0) continue;
+                for (size_t e = 0; e < ne; ++e)
+                    if (layers_[il].slot[e]) res[il * ne + e] = 1;
+            }
+            return res;
+        };
+
+        // Scenario A: deterministic multi-trade setup with Phase 1 (cand), Phase 2 (once), prior ties,
+        // skipped trade=-1 layer, and boosted draft layer (blk.40) crossing thresholds.
+        {
+            stop_async_ranker();
+            n_layer_ = 4;
+            draft_ = true;
+            n_expert_ = 32;
+            n_moe_ = 5;
+            n_trade_ = 3;
+            n_swap_ = 8;
+            warm_trades_ = 8;
+            async_swap_ = true;
+            freeze_experts_ = false;
+            card_far_ = false;
+            opt_.draft_cache_boost = 2.0f;
+            opt_.draft_cache_boost_explicit = true;
+            expert_cap_ = -1;
+            async_rank_hits_ = 0;
+            async_rank_misses_ = 0;
+
+            const size_t nl = 6;   // layers 0..3 trunk, layer 4 draft (blk.40), layer 5 skipped (trade=-1)
+            const size_t ne = (size_t) n_expert_;
+            layers_.assign(nl, Layer{});
+            dummy_vram_.assign(nl * ne, 1);
+            cached_ = 0;
+            const int trades[nl] = {0, 0, 1, 1, 2, -1};
+            for (size_t il = 0; il < nl; ++il) {
+                layers_[il].moe = (il != 5);
+                layers_[il].trade = trades[il];
+                layers_[il].slot.assign(ne, nullptr);
+                if (trades[il] >= 0) {
+                    // First 10 experts resident per tradeable layer (cold victims), rest non-resident.
+                    for (size_t e = 0; e < 10; ++e) {
+                        layers_[il].slot[e] = &dummy_vram_[il * ne + e];
+                        ++cached_;
+                    }
+                }
+            }
+            recent_.assign(nl * ne, 0.f);
+            prior_.assign(nl * ne, 0);
+            coming_.assign(nl * ne, 0);
+            use_.assign(nl * ne, 0);
+
+            // Keep 2 victims per layer warm so only the coldest victims are picked, and add prior ties.
+            for (size_t il = 0; il < 5; ++il) {
+                recent_[il * ne + 0] = 0.0f;
+                prior_[il * ne + 0] = 50;
+                recent_[il * ne + 1] = 0.0f;
+                prior_[il * ne + 1] = 10;   // colder prior tie-breaker
+                recent_[il * ne + 2] = 0.1f;
+                prior_[il * ne + 2] = 5;
+                recent_[il * ne + 3] = 0.2f;
+                prior_[il * ne + 3] = 5;
+                for (size_t e = 4; e < 10; ++e) recent_[il * ne + e] = 10.0f;
+            }
+            // Phase 1 (cand, r >= kSwapMin=3.0 after decay) candidates (exactly 3 eligible pairs across trades 0, 1, 2):
+            // Note written=2 with swap_half=64 -> keep = exp2(-2/64) ~= 0.97857.
+            recent_[0 * ne + 10] = 8.0f;    // trade 0 cand #1
+            prior_[0 * ne + 10] = 100;
+            recent_[1 * ne + 11] = 8.0f;    // trade 0 tie on recent, higher prior -> picked before (0, 10)
+            prior_[1 * ne + 11] = 200;
+            recent_[4 * ne + 12] = 2.0f;    // layer 4 (draft, trade 2): 2.0 * 0.97857 * 2.0 = 3.914 >= kSwapMin!
+            prior_[4 * ne + 12] = 30;
+            // Phase 2 (once, 1.0 <= r < kSwapMin after decay) candidates across trades 0, 1, 2 (6 eligible):
+            recent_[0 * ne + 15] = 2.4f;    // trade 0 once
+            recent_[1 * ne + 16] = 2.2f;    // trade 0 once
+            recent_[2 * ne + 17] = 2.6f;    // trade 1 once (highest once gain)
+            recent_[3 * ne + 18] = 2.1f;    // trade 1 once
+            recent_[4 * ne + 19] = 0.75f;   // layer 4 (draft, trade 2): 0.75 * 0.97857 * 2.0 = 1.468 in once!
+            recent_[4 * ne + 20] = 0.65f;   // layer 4 (draft, trade 2): 0.65 * 0.97857 * 2.0 = 1.272 in once!
+
+            start_async_ranker();
+            const int written = 2;
+            kick_async_rank(written);
+
+            // Apply follow()'s exact decay before take_async_rank().
+            const float keep = std::exp2(-(float) written / (float) swap_half());
+            for (float& r : recent_) r *= keep;
+            const std::vector<uint8_t> resident = build_resident();
+
+            std::vector<SwapPair> full_ref;
+            rank_swaps_fast(recent_, resident, coming_, 8, full_ref);
+            require(full_ref.size() == 8, "Scenario A must produce all 8 pairs (3 Phase-1 + 5 Phase-2)");
+            // Confirm Phase-1 draft boost picked (4, 12) in first 3 pairs and Phase-2 filled pairs 4..8.
+            bool saw_draft_cand = false;
+            bool saw_draft_once = false;
+            for (size_t i = 0; i < full_ref.size(); ++i) {
+                if (i < 3 && full_ref[i].in_il == 4 && full_ref[i].in_e == 12) saw_draft_cand = true;
+                if (i >= 3 && full_ref[i].in_il == 4 && (full_ref[i].in_e == 19 || full_ref[i].in_e == 20))
+                    saw_draft_once = true;
+            }
+            require(saw_draft_cand, "Scenario A must exercise boosted draft cand in Phase 1");
+            require(saw_draft_once, "Scenario A must exercise boosted draft once in Phase 2");
+
+            // Every prefix k in 1..8 must HIT and match rank_swaps_fast(..., k) bit-for-bit.
+            int64_t expected_hits = 0;
+            for (int k = 1; k <= 8; ++k) {
+                std::vector<SwapPair> async_out, ref_out;
+                const bool hit = take_async_rank(written, k, async_out);
+                require(hit, "take_async_rank must hit for every prefix k in 1..req_n_free");
+                ++expected_hits;
+                require(async_rank_hits_ == expected_hits && async_rank_misses_ == 0,
+                        "hit/miss counters mismatch during prefix checks");
+                rank_swaps_fast(recent_, resident, coming_, k, ref_out);
+                require(pairs_bit_equal(async_out, ref_out),
+                        "take_async_rank prefix slice must match rank_swaps_fast bit-for-bit");
+            }
+
+            // Miss cases: k = 0, k = 9 (> req_n_free), mismatched written, mutated recent_, coming_, resident.
+            std::vector<SwapPair> miss_out;
+            int64_t expected_misses = 0;
+            require(!take_async_rank(written, 0, miss_out), "k=0 must miss");
+            require(async_rank_misses_ == ++expected_misses, "k=0 must increment misses");
+            require(!take_async_rank(written, 9, miss_out), "k=9 > req_n_free must miss");
+            require(async_rank_misses_ == ++expected_misses, "k=9 must increment misses");
+            require(!take_async_rank(written + 1, 4, miss_out), "mismatched written must miss");
+            require(async_rank_misses_ == ++expected_misses, "mismatched written must increment misses");
+
+            // Mutated blk.40 recent_ must miss.
+            const float saved_r = recent_[4 * ne + 12];
+            recent_[4 * ne + 12] += 1.0f;
+            require(!take_async_rank(written, 4, miss_out), "mutated recent_ must miss");
+            require(async_rank_misses_ == ++expected_misses, "mutated recent_ must increment misses");
+            recent_[4 * ne + 12] = saved_r;
+
+            // Unsettled in-flight coming_ must miss.
+            coming_[0 * ne + 10] = 1;
+            require(!take_async_rank(written, 4, miss_out), "non-zero coming_ must miss");
+            require(async_rank_misses_ == ++expected_misses, "non-zero coming_ must increment misses");
+            coming_[0 * ne + 10] = 0;
+
+            // Residency mismatch must miss.
+            uint8_t* saved_slot = layers_[0].slot[0];
+            layers_[0].slot[0] = nullptr;
+            require(!take_async_rank(written, 4, miss_out), "residency change must miss");
+            require(async_rank_misses_ == ++expected_misses, "residency change must increment misses");
+            layers_[0].slot[0] = saved_slot;
+            require(async_rank_hits_ == expected_hits, "misses must not increment hits");
+        }
+
+        // Scenario B: Randomized prefix-monotonicity fuzz across 50 seeds with req_n_free = 24 (> kOnceCap = 16).
+        {
+            stop_async_ranker();
+            n_layer_ = 3;
+            draft_ = true;
+            n_expert_ = 64;
+            n_moe_ = 4;
+            n_swap_ = 24;
+            warm_trades_ = 24;
+            async_swap_ = true;
+            freeze_experts_ = false;
+            card_far_ = false;
+            async_rank_hits_ = 0;
+            async_rank_misses_ = 0;
+
+            uint64_t rng = 0x517cc1b727220a95ULL;
+            const auto next_u32 = [&]() -> uint32_t {
+                rng ^= rng >> 12;
+                rng ^= rng << 25;
+                rng ^= rng >> 27;
+                return (uint32_t) ((rng * 2685821657736338717ULL) >> 32);
+            };
+
+            const size_t nl = 4;
+            const size_t ne = (size_t) n_expert_;
+            layers_.assign(nl, Layer{});
+            dummy_vram_.assign(nl * ne, 1);
+            recent_.assign(nl * ne, 0.f);
+            prior_.assign(nl * ne, 0);
+            coming_.assign(nl * ne, 0);
+            use_.assign(nl * ne, 0);
+            start_async_ranker();
+
+            const int writtens[4] = {1, 2, 4, 8};
+            for (int seed = 0; seed < 50; ++seed) {
+                n_trade_ = 1 + (seed % 3);
+                opt_.draft_cache_boost = (seed & 1) ? 2.0f : 1.0f;
+                opt_.draft_cache_boost_explicit = true;
+                cached_ = 0;
+                for (size_t il = 0; il < nl; ++il) {
+                    layers_[il].moe = true;
+                    layers_[il].trade = (int) (il % (size_t) n_trade_);
+                    layers_[il].slot.assign(ne, nullptr);
+                    for (size_t e = 0; e < ne; ++e) {
+                        const bool is_res = (next_u32() % 100) < 45;
+                        if (is_res) {
+                            layers_[il].slot[e] = &dummy_vram_[il * ne + e];
+                            ++cached_;
+                        }
+                        const uint32_t bucket = next_u32() % 10;
+                        float rv = 0.0f;
+                        if (bucket < 3) rv = 0.0f;
+                        else if (bucket < 5) rv = 0.25f * (float) (next_u32() % 4);
+                        else if (bucket < 8) rv = 1.0f + 0.5f * (float) (next_u32() % 5);
+                        else rv = 3.5f + 1.0f * (float) (next_u32() % 10);
+                        recent_[il * ne + e] = rv;
+                        prior_[il * ne + e] = (int64_t) (next_u32() % 8);   // frequent ties
+                        coming_[il * ne + e] = 0;
+                    }
+                }
+                const int w = writtens[seed % 4];
+                kick_async_rank(w);
+                const float keep = std::exp2(-(float) w / (float) swap_half());
+                for (float& r : recent_) r *= keep;
+                const std::vector<uint8_t> resident = build_resident();
+
+                for (int k = 1; k <= 24; ++k) {
+                    std::vector<SwapPair> async_out, ref_out;
+                    require(take_async_rank(w, k, async_out), "fuzz take_async_rank must hit for k in 1..24");
+                    rank_swaps_fast(recent_, resident, coming_, k, ref_out);
+                    require(pairs_bit_equal(async_out, ref_out),
+                            "fuzz take_async_rank prefix must match rank_swaps_fast bit-for-bit across kOnceCap=16");
+                }
+            }
+            require(async_rank_hits_ == 50 * 24 && async_rank_misses_ == 0,
+                    "fuzz must achieve 1200 hits and 0 misses");
+            stop_async_ranker();
+            n_swap_ = 0;
+        }
+    }
+
+    void test_async_rank_step_draft_follow_lifecycle() {
+        const auto pairs_bit_equal = [](const std::vector<SwapPair>& a, const std::vector<SwapPair>& b) {
+            if (a.size() != b.size()) return false;
+            for (size_t i = 0; i < a.size(); ++i) {
+                if (a[i].in_il != b[i].in_il || a[i].in_e != b[i].in_e || a[i].out_il != b[i].out_il ||
+                    a[i].out_e != b[i].out_e)
+                    return false;
+                if (std::memcmp(&a[i].gain, &b[i].gain, sizeof(float)) != 0) return false;
+            }
+            return true;
+        };
+        const auto build_resident = [&]() {
+            const size_t ne = (size_t) n_expert_;
+            std::vector<uint8_t> res(layers_.size() * ne, 0);
+            for (size_t il = 0; il < layers_.size(); ++il) {
+                if (layers_[il].trade < 0) continue;
+                for (size_t e = 0; e < ne; ++e)
+                    if (layers_[il].slot[e]) res[il * ne + e] = 1;
+            }
+            return res;
+        };
+
+        stop_async_ranker();
+        n_layer_ = 3;
+        n_expert_ = 32;
+        n_moe_ = 4;
+        n_trade_ = 2;
+        n_swap_ = 8;
+        warm_trades_ = 8;
+        async_swap_ = true;
+        freeze_experts_ = false;
+        card_far_ = false;
+        opt_.swap_adaptive = true;
+        opt_.window = 4;
+        opt_.draft_cache_boost = 2.0f;
+        opt_.draft_cache_boost_explicit = true;
+        async_rank_hits_ = 0;
+        async_rank_misses_ = 0;
+        async_rank_last_written_ = 0;
+
+        const size_t nl = 4;   // layers 0..2 trunk, layer 3 = blk.40 MoE draft
+        const size_t ne = (size_t) n_expert_;
+        layers_.assign(nl, Layer{});
+        dummy_vram_.assign(nl * ne, 1);
+        cached_ = 0;
+        for (size_t il = 0; il < nl; ++il) {
+            layers_[il].moe = true;
+            layers_[il].trade = (il == 3) ? 1 : 0;
+            layers_[il].slot.assign(ne, nullptr);
+            for (size_t e = 0; e < 12; ++e) {
+                layers_[il].slot[e] = &dummy_vram_[il * ne + e];
+                ++cached_;
+            }
+        }
+        recent_.assign(nl * ne, 0.f);
+        prior_.assign(nl * ne, 0);
+        coming_.assign(nl * ne, 0);
+        use_.assign(nl * ne, 0);
+
+        // Verify draft_has_moe() transitions cleanly.
+        draft_ = false;
+        require(!draft_has_moe(), "draft_has_moe() must be false when draft_ == false");
+        draft_ = true;
+        layers_[3].moe = false;
+        require(!draft_has_moe(), "draft_has_moe() must be false when draft layer has !moe");
+        layers_[3].moe = true;
+        require(draft_has_moe(), "draft_has_moe() must be true for MoE draft layer");
+
+        start_async_ranker();
+
+        // Simulate 14 decode turns:
+        //   Turns 0..7:   serve --batch-mtp (draft_many mutates blk.40 + kicks -> step_impl follow(2) with
+        //                 swap_adaptive clamping n_free in {1, 2, 4, 6, 8} -> trunk mutates recent_ + kicks)
+        //   Turn 8:       skipped-draft transition (!should_draft_step, R = 2 -> R = 1): expected single
+        //                 transition miss (req_written 2 != 1), then step_impl sets last_written = 1 and kicks 1
+        //   Turn 9:       steady undrafted serve turn (R = 1, no draft_many) -> HIT off turn 8's step_impl kick
+        //   Turn 10:      re-enter drafted serve (R = 1 -> R = 2): draft_many max(1, 2) = 2 -> immediate HIT
+        //   Turns 11..12: CLI/solo MTP multi-step draft(i=0,1,2) mutating blk.40 + kicking min(i+2, window)=4 ->
+        //                 window(t=4) follow(4) with swap_adaptive n_free -> HIT
+        //   Turn 13:      DMTP block_guess_ path via real Engine::draft(0, 0, &prob) -> guess_block() mutates blk.40
+        //                 and sets block_n_=3 -> Engine::draft() kicks 1+block_n_=4 -> window(t=4) follow(4) -> HIT
+        const int adaptive_caps[14] = {1, 2, 4, 6, 8, 2, 1, 4, 2, 2, 4, 2, 8, 2};
+        for (int turn = 0; turn < 14; ++turn) {
+            int written = 2;
+            bool expect_hit = true;
+            if (turn <= 7 || turn == 10) {
+                // draft_many(): mutates blk.40 recent_ and kicks predicted written = max(last_written, n + rows).
+                recent_[(size_t) n_layer_ * ne + (size_t) (12 + (turn % 16))] += 2.0f;
+                recent_[(size_t) n_layer_ * ne + (size_t) (13 + (turn % 15))] += 1.0f;
+                const int pred = std::max(async_rank_last_written_, 1 + 1);
+                require(pred == 2, "draft_many predicted written must be 2 for 1 seq + 1 draft");
+                kick_async_rank(pred);
+            } else if (turn == 8) {
+                // Skipped-draft transition: R drops 2 -> 1 with no draft_many(); 1 transition miss is expected.
+                written = 1;
+                expect_hit = false;
+            } else if (turn == 9) {
+                // Steady undrafted turn: recent_ untouched since turn 8's step_impl kick(1) -> must HIT!
+                written = 1;
+            } else if (turn <= 12) {
+                // CLI/solo multi-step draft(token, i) for i = 0, 1, 2 -> window(t = 4).
+                written = 4;
+                for (int i = 0; i < 3; ++i) {
+                    recent_[(size_t) n_layer_ * ne + (size_t) (14 + ((turn + i) % 14))] += 1.0f;
+                    const int pred = std::max(1, std::min(i + 2, std::max(1, opt_.window)));
+                    kick_async_rank(pred);
+                }
+            } else {
+                // DMTP block_guess_ early-return path inside real Engine::draft(token, 0, &prob).
+                written = 4;
+                strata::poly::Likeliest mock_block[4] = {};
+                n_vocab_ = 16;
+                pos_ = 0;
+                opt_.max_context = 64;
+                h_block_ = mock_block;
+                block_guess_ = true;
+                mock_guess_block_on_ = true;
+                mock_guess_block_calls_ = 0;
+                float p0 = 0.f, p1 = 0.f;
+                const int32_t t0 = draft(0, 0, &p0);
+                const int32_t t1 = draft(0, 1, &p1);
+                require(mock_guess_block_calls_ == 1, "Engine::draft() must invoke guess_block() only on i == 0");
+                require(t0 == 7 && p0 == 0.9f && t1 == 8 && p1 == 0.8f,
+                        "Engine::draft() block_guess_ must return h_block_[i]");
+                mock_guess_block_on_ = false;
+                block_guess_ = false;
+                h_block_ = nullptr;
+            }
+
+            // follow(written): decays recent_ and takes async rank with adaptive n_free <= req_n_free (8).
+            const float keep = std::exp2(-(float) written / (float) swap_half());
+            for (float& r : recent_) r *= keep;
+            const int n_free = adaptive_caps[turn];
+            std::vector<SwapPair> async_out, ref_out;
+            const bool hit = take_async_rank(written, n_free, async_out);
+            require(hit == expect_hit,
+                    expect_hit ? "step/window follow() must HIT async ranker after draft/step kick"
+                               : "R=2->R=1 skipped-draft transition must miss once and fall back cleanly");
+            const std::vector<uint8_t> resident = build_resident();
+            rank_swaps_fast(recent_, resident, coming_, n_free, ref_out);
+            const std::vector<SwapPair>& chosen = hit ? async_out : ref_out;
+            if (hit) {
+                require(pairs_bit_equal(async_out, ref_out),
+                        "lifecycle take_async_rank output must match rank_swaps_fast bit-for-bit");
+            }
+
+            // Apply dispatched swaps and mark them settled before next step.
+            for (const SwapPair& sp : chosen) {
+                uint8_t*& out_slot = layers_[(size_t) sp.out_il].slot[(size_t) sp.out_e];
+                require(out_slot != nullptr, "evicted victim slot must be resident");
+                layers_[(size_t) sp.in_il].slot[(size_t) sp.in_e] = out_slot;
+                out_slot = nullptr;
+            }
+
+            // Trunk forward pass mutates layers 0..2 recent_, then step_impl()/window() kicks with written.
+            for (int il = 0; il < n_layer_; ++il) {
+                recent_[(size_t) il * ne + (size_t) (12 + ((turn + il) % 16))] += 3.5f;
+                recent_[(size_t) il * ne + (size_t) (16 + ((turn * 3 + il) % 12))] += 1.5f;
+            }
+            async_rank_last_written_ = written;
+            kick_async_rank(written);
+        }
+
+        require(async_swap_rank_hits() == 13, "lifecycle test must record 13 async ranker hits");
+        require(async_swap_rank_misses() == 1,
+                "lifecycle test must record exactly 1 miss (R=2->R=1 skipped-draft transition)");
+        require(async_rank_last_written_ == 4, "async_rank_last_written_ should track last decode written");
+        end_read();
+        require(async_rank_last_written_ == 0, "end_read() must reset async_rank_last_written_ to 0");
+        stop_async_ranker();
+        n_swap_ = 0;
+    }
+
+    void guess_block(int32_t) override {
+        if (!mock_guess_block_on_) return;
+        ++mock_guess_block_calls_;
+        recent_[(size_t) n_layer_ * (size_t) n_expert_ + 20] += 3.0f;
+        block_n_ = 3;
+        h_block_[0] = {7, 0.9f};
+        h_block_[1] = {8, 0.8f};
+        h_block_[2] = {9, 0.7f};
+    }
+
+    bool mock_guess_block_on_ = false;
+    int mock_guess_block_calls_ = 0;
     float test_eff_skip(bool pb) const { return effective_prefill_skip_weight(pb); }
     int64_t test_prune(int n, int32_t* ids, float* w, float thresh = -1.f) const {
         return prune_prefill_tail_cold(layers_[0], 0, n, ids, w, thresh);
@@ -1041,6 +1475,9 @@ public:
     size_t mock_non_cache_metal = 0;
     size_t mock_host_extra = 0;
     MetalVmStats mock_vm{0, 0, 0, 0, true, 1, 0};
+    std::vector<MetalVmStats> mock_vm_seq;
+    mutable size_t mock_vm_seq_idx = 0;
+    mutable unsigned vm_stats_calls = 0;
     uint64_t mock_now_ms = 100000;
     unsigned resizes = 0;
     size_t last_resize_limit = 0;
@@ -1135,6 +1572,7 @@ public:
     }
     uint64_t swap_prev_bytes() const { return metal_swap_prev_bytes_; }
     uint64_t swapout_window_base_bytes() const { return metal_swapout_window_base_bytes_; }
+    void set_end_read_unclamp_env(int v) { metal_end_read_unclamp_env_ = v; }
     void add_mock_cache_bytes(size_t delta) { metal_cache_bytes_ += delta; }
     bool mock_resize_noop = false;
 
@@ -1172,8 +1610,17 @@ private:
     std::vector<uint8_t> dummy_slots_;
 
 protected:
-    MetalVmStats metal_vm_stats() const override { return mock_vm; }
+    MetalVmStats metal_vm_stats() const override {
+        ++vm_stats_calls;
+        if (!mock_vm_seq.empty()) {
+            const size_t i = std::min(mock_vm_seq_idx, mock_vm_seq.size() - 1);
+            if (mock_vm_seq_idx + 1 < mock_vm_seq.size()) ++mock_vm_seq_idx;
+            return mock_vm_seq[i];
+        }
+        return mock_vm;
+    }
     uint64_t metal_now_ms() const override { return mock_now_ms; }
+    uint32_t metal_end_read_settle_sleep_ms() const noexcept override { return 0; }
     std::optional<uint64_t> metal_host_available() const override { return mock_host; }
     std::optional<uint64_t> metal_small_ram_host_avail() const override {
         return mock_small_host ? mock_small_host : mock_host;
@@ -2020,10 +2467,12 @@ void test_metal_end_read_reclaim() {
                 "pageable h_res_buf_ releases 0 Metal bytes and must not trigger Metal refill");
     }
 
-    // 9. Target clamped strictly to held + freed_prompt even when unrelated headroom is much larger.
-    {
+    // 9a. STRATA_METAL_END_READ_UNCLAMP=0 rollback (16 GiB) and >18 GiB default (24 GiB) clamp strictly to
+    //     held + freed_prompt even when unrelated headroom is much larger.
+    for (int mode = 0; mode < 2; ++mode) {
         MetalCoverBudgetTestEngine eng;
-        eng.mock_total_ram = uint64_t(16) << 30;
+        eng.mock_total_ram = mode == 0 ? (uint64_t(16) << 30) : (uint64_t(24) << 30);
+        eng.set_end_read_unclamp_env(mode == 0 ? 0 : -1);
         eng.mock_vm = {4000 * MiB, 1000 * MiB, 6000 * MiB, 0, true, 1, 0};
         eng.mock_host = 6000 * MiB;
         const size_t small_held = 1000 * MiB;
@@ -2037,7 +2486,28 @@ void test_metal_end_read_reclaim() {
         require(!eng.has_h_res(), "clamped end_read() must free prompt buffers");
         require(eng.resizes == 1 && eng.last_resize_limit == small_held + freed_200 &&
                     eng.cache_bytes() == small_held + freed_200,
-                "end_read() must clamp refill target strictly to held + freed_prompt");
+                "clamped end_read() (UNCLAMP=0 or >18 GiB default) must clamp refill target strictly to held + freed_prompt");
+    }
+
+    // 9b. <= 18 GiB default (STRATA_METAL_END_READ_UNCLAMP auto ON) skips held + freed_prompt truncation
+    //     and grows to full safe target bounded by eff_small_cap / host_reserve / refill cushion.
+    {
+        MetalCoverBudgetTestEngine eng;
+        eng.mock_total_ram = uint64_t(16) << 30;
+        eng.mock_vm = {4000 * MiB, 1000 * MiB, 6000 * MiB, 0, true, 1, 0};
+        eng.mock_host = 6000 * MiB;
+        const size_t small_held = 1000 * MiB;
+        const size_t freed_200 = 200 * MiB;
+        eng.attach_mock_exp(small_held);
+        eng.mock_non_cache_metal = 2000 * MiB;
+        eng.mock_host_extra = 0;
+        eng.attach_mock_prompt_h_res(freed_200);
+
+        eng.end_read();
+        require(!eng.has_h_res(), "unclamped end_read() must free prompt buffers");
+        require(eng.resizes == 1 && eng.last_resize_limit > small_held + freed_200 &&
+                    eng.cache_bytes() == eng.last_resize_limit,
+                "<= 18 GiB unclamped end_read() must grow beyond held + freed_prompt to safe Decode headroom");
     }
 
     // 10. Active swap_growing (swapout jump against window base) suppresses end_read() refill.
@@ -2288,9 +2758,1789 @@ void test_metal_end_read_reclaim() {
                     eng.pending_pageable_freed_bytes() == outer.pageable_freed_bytes,
                 "16: end_read() must restore exact outer metal_pending_free_ snapshot on exit");
     }
+
+    // 17. Opt-in STRATA_METAL_END_READ_SWAP_RECLAIM: strictly default-OFF, net-negative cap under
+    //     transient swap_growing or brief CRITICAL -> WARN settle, and fail-closed safety guards.
+    {
+        constexpr const char* kSwapReclaimEnv = "STRATA_METAL_END_READ_SWAP_RECLAIM";
+        const char* orig_env = std::getenv(kSwapReclaimEnv);
+        struct SwapReclaimEnvGuard {
+            const char* key;
+            bool had;
+            std::string val;
+            ~SwapReclaimEnvGuard() {
+                if (had) setenv(key, val.c_str(), 1);
+                else unsetenv(key);
+            }
+        } env_guard{kSwapReclaimEnv, orig_env != nullptr, orig_env ? std::string(orig_env) : std::string()};
+
+        constexpr size_t kFreed1117 = 1117 * MiB;
+        constexpr size_t kExpectedGrow1117 = kFreed1117 - (kFreed1117 / 4);
+        constexpr uint64_t GiB = uint64_t(1) << 30;
+
+        auto setup_swap_eng = [&](MetalCoverBudgetTestEngine& eng, size_t freed_bytes,
+                                  const strata::poly::MetalVmSample& vm,
+                                  uint64_t base_swap = 4 * GiB, uint64_t base_swapout = 100 * MiB) {
+            eng.mock_total_ram = 16 * GiB;
+            eng.set_swap_baseline(base_swap, base_swap, base_swapout);
+            eng.mock_vm = vm;
+            eng.mock_vm_seq.clear();
+            eng.mock_vm_seq_idx = 0;
+            eng.vm_stats_calls = 0;
+            eng.mock_host = 6000 * MiB;
+            eng.attach_mock_exp(kHeld);
+            eng.mock_non_cache_metal = 2000 * MiB;
+            eng.mock_host_extra = 0;
+            eng.attach_mock_prompt_h_res(freed_bytes);
+        };
+
+        // 17a. Unset, "0", and invalid values keep exact legacy veto under swap_growing=true.
+        for (const char* v : {static_cast<const char*>(nullptr), "0", "invalid"}) {
+            if (v) setenv(kSwapReclaimEnv, v, 1);
+            else unsetenv(kSwapReclaimEnv);
+            MetalCoverBudgetTestEngine eng;
+            const strata::poly::MetalVmSample vm{4000 * MiB, 2000 * MiB, 6000 * MiB, 4 * GiB, true,
+                                                 strata::poly::kMetalVmPressureWarn, 200 * MiB};
+            setup_swap_eng(eng, kFreed1117, vm);
+
+            eng.end_read();
+            require(!eng.has_h_res(), "17a: blocked end_read() must still free prompt buffers");
+            require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
+                    "17a: STRATA_METAL_END_READ_SWAP_RECLAIM unset/0/invalid must keep legacy swap_growing veto");
+            require(eng.swap_prev_bytes() == 4 * GiB && eng.swapout_window_base_bytes() == 100 * MiB,
+                    "17a: blocked end_read() must preserve VM swap baseline");
+        }
+
+        // 17b. =1 with swap_growing=true and 1117 MiB freed grows strictly within net-negative cap and refreshes VM baseline.
+        {
+            setenv(kSwapReclaimEnv, "1", 1);
+            MetalCoverBudgetTestEngine eng;
+            const strata::poly::MetalVmSample vm{4000 * MiB, 2000 * MiB, 6000 * MiB, 4 * GiB + 64 * MiB, true,
+                                                 strata::poly::kMetalVmPressureWarn, 250 * MiB};
+            setup_swap_eng(eng, kFreed1117, vm);
+
+            eng.end_read();
+            require(!eng.has_h_res(), "17b: swap-reclaim end_read() must free prompt buffers");
+            require(eng.resizes == 1 && eng.last_resize_limit == kHeld + kExpectedGrow1117 &&
+                        eng.cache_bytes() == kHeld + kExpectedGrow1117,
+                    "17b: STRATA_METAL_END_READ_SWAP_RECLAIM=1 must grow to exact net-negative cap for 1117 MiB freed");
+            require(eng.swap_prev_bytes() == vm.swap_used_bytes &&
+                        eng.swapout_window_base_bytes() == vm.swapout_bytes,
+                    "17b: successful swap-reclaim grow must refresh VM swap baseline");
+            require(eng.last_grow_ms() == eng.mock_now_ms && eng.last_mid_poll_ms() == eng.mock_now_ms,
+                    "17b: successful swap-reclaim grow must stamp grow and mid-poll timestamps");
+            require(eng.pending_freed_bytes() == 0, "17b: must restore metal_pending_free_ to 0");
+        }
+
+        // 17c. =1 with 600 MiB freed leaves >= 256 MiB returned to XNU (cap = held + 344 MiB).
+        {
+            setenv(kSwapReclaimEnv, "1", 1);
+            MetalCoverBudgetTestEngine eng;
+            const strata::poly::MetalVmSample vm{4000 * MiB, 2000 * MiB, 6000 * MiB, 4 * GiB, true,
+                                                 strata::poly::kMetalVmPressureWarn, 250 * MiB};
+            setup_swap_eng(eng, 600 * MiB, vm);
+
+            eng.end_read();
+            require(eng.resizes == 1 && eng.last_resize_limit == kHeld + 344 * MiB &&
+                        eng.cache_bytes() == kHeld + 344 * MiB,
+                    "17c: 600 MiB freed must leave >= 256 MiB returned to XNU (cap = held + 344 MiB)");
+        }
+
+        // 17d. =1 with transient CRITICAL -> unknown(0) -> WARN settles on attempt 2 (unknown must not clear
+        //      CRITICAL) and grows strictly within net-negative cap even when swap_growing is false.
+        {
+            setenv(kSwapReclaimEnv, "1", 1);
+            MetalCoverBudgetTestEngine eng;
+            const strata::poly::MetalVmSample crit_vm{4000 * MiB, 2000 * MiB, 6000 * MiB, 4 * GiB, true,
+                                                      strata::poly::kMetalVmPressureCritical, 100 * MiB};
+            const strata::poly::MetalVmSample unknown_vm{4000 * MiB, 2000 * MiB, 6000 * MiB, 4 * GiB, true,
+                                                         0u, 100 * MiB};
+            const strata::poly::MetalVmSample warn_vm{4000 * MiB, 2000 * MiB, 6000 * MiB, 4 * GiB, true,
+                                                      strata::poly::kMetalVmPressureWarn, 100 * MiB};
+            setup_swap_eng(eng, kFreed1117, crit_vm);
+            // [0] want_free_prompt, [1] pre_vm, [2] post_vm, [3] attempt 0 (CRITICAL),
+            // [4] attempt 1 (unknown=0, must keep polling), [5] attempt 2 (WARN, settles!).
+            eng.mock_vm_seq = {crit_vm, crit_vm, crit_vm, crit_vm, unknown_vm, warn_vm};
+
+            eng.end_read();
+            require(eng.resizes == 1 && eng.last_resize_limit == kHeld + kExpectedGrow1117 &&
+                        eng.cache_bytes() == kHeld + kExpectedGrow1117,
+                    "17d: transient CRITICAL -> unknown -> WARN settle must grow strictly within net-negative cap");
+            require(eng.vm_stats_calls >= 6 && eng.mock_vm_seq_idx == eng.mock_vm_seq.size() - 1,
+                    "17d: settle loop must continue past unknown(0) poll to confirmed WARN poll");
+        }
+
+        // 17e. =1 with persistent CRITICAL across all 3 settle polls stays blocked.
+        {
+            setenv(kSwapReclaimEnv, "1", 1);
+            MetalCoverBudgetTestEngine eng;
+            const strata::poly::MetalVmSample crit_vm{4000 * MiB, 2000 * MiB, 6000 * MiB, 4 * GiB, true,
+                                                      strata::poly::kMetalVmPressureCritical, 100 * MiB};
+            setup_swap_eng(eng, kFreed1117, crit_vm);
+
+            eng.end_read();
+            require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
+                    "17e: persistent CRITICAL must remain blocked even with STRATA_METAL_END_READ_SWAP_RECLAIM=1");
+            require(eng.vm_stats_calls == 6,
+                    "17e: persistent CRITICAL must poll metal_vm_stats() for want_free_prompt + pre_vm + post_vm + 3 settle attempts");
+        }
+
+        // 17f. =1 with swap_used >= 12 GiB calm ceiling stays blocked.
+        {
+            setenv(kSwapReclaimEnv, "1", 1);
+            MetalCoverBudgetTestEngine eng;
+            const strata::poly::MetalVmSample high_swap{4000 * MiB, 2000 * MiB, 6000 * MiB, 12 * GiB, true,
+                                                        strata::poly::kMetalVmPressureWarn, 250 * MiB};
+            setup_swap_eng(eng, kFreed1117, high_swap, /*base_swap=*/11 * GiB, /*base_swapout=*/100 * MiB);
+
+            eng.end_read();
+            require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
+                    "17f: swap_used >= 12 GiB calm ceiling must stay blocked");
+            require(eng.swap_prev_bytes() == 11 * GiB && eng.swapout_window_base_bytes() == 100 * MiB,
+                    "17f: swap-ceiling veto must preserve VM swap baseline");
+        }
+
+        // 17g. =1 with freed_prompt < 512 MiB stays blocked under swap_growing=true.
+        {
+            setenv(kSwapReclaimEnv, "1", 1);
+            MetalCoverBudgetTestEngine eng;
+            const strata::poly::MetalVmSample vm{4000 * MiB, 2000 * MiB, 6000 * MiB, 4 * GiB, true,
+                                                 strata::poly::kMetalVmPressureWarn, 250 * MiB};
+            setup_swap_eng(eng, 511 * MiB, vm);
+
+            eng.end_read();
+            require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
+                    "17g: freed_prompt < 512 MiB must stay blocked under swap_growing=true");
+            require(eng.swap_prev_bytes() == 4 * GiB && eng.swapout_window_base_bytes() == 100 * MiB,
+                    "17g: below-512MiB veto must preserve VM swap baseline");
+        }
+
+        // 17h. =1 with invalid VM samples across all 3 CRITICAL settle polls stays CRITICAL and blocked.
+        {
+            setenv(kSwapReclaimEnv, "1", 1);
+            MetalCoverBudgetTestEngine eng;
+            const strata::poly::MetalVmSample crit_vm{4000 * MiB, 2000 * MiB, 6000 * MiB, 4 * GiB, true,
+                                                      strata::poly::kMetalVmPressureCritical, 100 * MiB};
+            const strata::poly::MetalVmSample bad_vm{0, 0, 0, 0, false, 0, 0};
+            setup_swap_eng(eng, kFreed1117, crit_vm);
+            eng.mock_vm_seq = {crit_vm, crit_vm, crit_vm, bad_vm, bad_vm, bad_vm};
+
+            eng.end_read();
+            require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
+                    "17h: invalid VM samples during CRITICAL settle must stay blocked");
+            require(eng.vm_stats_calls == 6,
+                    "17h: invalid VM samples must exhaust all 3 settle polls without clearing CRITICAL");
+        }
+
+        // 17i. =1 with unknown pressure (valid=true, pressure=0, sysctl failure) across all 3 settle polls stays blocked.
+        {
+            setenv(kSwapReclaimEnv, "1", 1);
+            MetalCoverBudgetTestEngine eng;
+            const strata::poly::MetalVmSample crit_vm{4000 * MiB, 2000 * MiB, 6000 * MiB, 4 * GiB, true,
+                                                      strata::poly::kMetalVmPressureCritical, 100 * MiB};
+            const strata::poly::MetalVmSample unknown_vm{4000 * MiB, 2000 * MiB, 6000 * MiB, 4 * GiB, true,
+                                                         0u, 100 * MiB};
+            setup_swap_eng(eng, kFreed1117, crit_vm);
+            eng.mock_vm_seq = {crit_vm, crit_vm, crit_vm, unknown_vm, unknown_vm, unknown_vm};
+
+            eng.end_read();
+            require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
+                    "17i: unknown pressure (sysctl failure) must never clear CRITICAL");
+            require(eng.vm_stats_calls == 6,
+                    "17i: unknown pressure must exhaust all 3 settle polls without entering reclaim");
+        }
+
+        // 17j. =1 settled CRITICAL -> WARN with swap_growing=false and swap_used >= 12 GiB short-circuits
+        //      at can_attempt_reclaim without entering metal_compute_target_cache_bytes().
+        {
+            setenv(kSwapReclaimEnv, "1", 1);
+            MetalCoverBudgetTestEngine eng;
+            const strata::poly::MetalVmSample crit_vm{4000 * MiB, 2000 * MiB, 6000 * MiB, 12 * GiB, true,
+                                                      strata::poly::kMetalVmPressureCritical, 100 * MiB};
+            const strata::poly::MetalVmSample high_swap_warn{4000 * MiB, 2000 * MiB, 6000 * MiB, 12 * GiB, true,
+                                                             strata::poly::kMetalVmPressureWarn, 100 * MiB};
+            setup_swap_eng(eng, kFreed1117, crit_vm, /*base_swap=*/12 * GiB, /*base_swapout=*/100 * MiB);
+            eng.mock_vm_seq = {crit_vm, crit_vm, crit_vm, high_swap_warn};
+
+            eng.end_read();
+            require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
+                    "17j: settled CRITICAL with swap_used >= 12 GiB must stay blocked");
+            require(eng.vm_stats_calls == 4,
+                    "17j: settled CRITICAL at swap ceiling must skip metal_compute_target_cache_bytes()");
+        }
+    }
 #endif
     std::printf("  [PASS] test_metal_end_read_reclaim\n");
 }
+
+#if defined(STRATA_GPU_METAL)
+class MetalEndReadTestEngine final : public Engine {
+public:
+    std::optional<uint64_t> mock_host = uint64_t(10) << 30;
+    uint64_t mock_total_ram = uint64_t(16) << 30;
+    size_t mock_non_cache_metal = size_t(2000) << 20;
+    MetalVmStats mock_vm{uint64_t(3) << 30, uint64_t(2) << 30, uint64_t(10) << 30, uint64_t(1) << 30, true, 1, 0};
+    uint64_t mock_now_ms = 200000;
+    bool use_real_alloc_delta = false;
+    size_t mock_extra_wired = 0;
+
+    MetalEndReadTestEngine() {
+        opt_.metal_balanced = true;
+        opt_.gpu_experts = true;
+        opt_.graphs = false;
+        opt_.expert_swaps = 0;
+        cudaStream_t s = nullptr;
+        if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess)
+            throw std::runtime_error("cudaStreamCreateWithFlags failed");
+        st_ = s;
+        workers_ = std::make_shared<Workers>(2);
+    }
+
+    void setup_temp_stage_fixture(size_t stage_bytes, uint64_t ram_bytes, int env_mode) {
+        mock_total_ram = ram_bytes;
+        metal_end_read_stage_free_env_ = env_mode;
+        metal_stage_temp_released_ = false;
+        if (!mmq_) mmq_ = std::make_unique<strata::poly::Mmq>();
+        n_moe_ = 1;
+        n_layer_ = 1;
+        n_expert_ = 4;
+        cached_ = 1;
+        ahead_slots_ = 0;
+        card_far_ = false;
+        stage_bytes_ = stage_narrow_ = stage_wide_ = stage_bytes;
+        layers_.resize(1);
+        layers_[0].moe = true;
+        layers_[0].slot.assign(4, nullptr);
+    }
+
+    void call_ensure_stage() { ensure_stage(); }
+    void set_stage_sizes(size_t b) { stage_bytes_ = stage_narrow_ = stage_wide_ = b; }
+    uint8_t* stage_ptr() const { return stage_; }
+    bool stage_temp_enabled() const { return metal_end_read_stage_free_enabled(); }
+    bool stage_temp_released() const { return metal_stage_temp_released_; }
+    bool end_read_unclamp_enabled() const { return metal_end_read_unclamp_enabled(); }
+    bool end_read_reseed_enabled() const { return metal_end_read_reseed_enabled(); }
+    size_t small_ram_cap() const { return metal_small_ram_cap(); }
+    float recent_of(int il, int e) const {
+        const size_t idx = (size_t) il * (size_t) n_expert_ + (size_t) e;
+        return idx < recent_.size() ? recent_[idx] : 0.f;
+    }
+    void set_ahead_slots(int n) { ahead_slots_ = n; }
+    void set_stage_temp_env(int v) { metal_end_read_stage_free_env_ = v; }
+    void set_unclamp_env(int v) { metal_end_read_unclamp_env_ = v; }
+    void set_reseed_env(int v) { metal_end_read_reseed_env_ = v; }
+    void set_reseed_max(int m) { metal_end_read_reseed_max_ = m; }
+    void set_short_read_no_stage_max(int v) { metal_short_read_no_stage_max_env_ = v; }
+    int test_short_read_no_stage_max() const noexcept { return metal_short_read_no_stage_max(); }
+    void set_scratch_sized_regrow_env(int v) { metal_scratch_sized_regrow_env_ = v; }
+    void set_stage_ahead(int v) { opt_.stage_ahead = v; }
+    void set_host_pool_bytes(size_t b) { pool_bytes_ = b; }
+    void set_external_reserve_mib(int asked_mib, int vram_res_mib) {
+        asked_reserve_mib_ = asked_mib;
+        opt_.vram_reserve_mib = vram_res_mib;
+    }
+    void set_max_vram_mib(int mib) { opt_.max_vram_mib = mib; }
+    void* stream_ptr() const { return st_; }
+    static bool test_skip_unused_mmq_enabled() noexcept { return Engine::metal_skip_unused_mmq_enabled(); }
+    static bool test_scratch_shrink_enabled() noexcept { return Engine::metal_scratch_shrink_enabled(); }
+    void setup_deferred_mmq_fixture(size_t total_bytes, bool has_mqx = true) {
+        constexpr size_t kStep = 4096;
+        metal_moe_mmq_total_ = total_bytes;
+        for (size_t i = 0; i < 7; ++i) {
+            metal_moe_mmq_at_[i] =
+                std::min(i * kStep, total_bytes > kStep ? total_bytes - kStep : 0);
+        }
+        metal_moe_mmq_mixed_ = true;
+        metal_moe_mmq_has_mqx_ = has_mqx;
+        metal_moe_mmq_captured_.store(false, std::memory_order_release);
+        metal_moe_mmq_base_ = nullptr;
+        gu_ = hx_ = dx_ = nullptr;
+        mq_ = mq2_ = mqu_ = nullptr;
+        if (has_mqx) mqx_ = nullptr;
+        mqx_bytes_ = kStep;
+        metal_moe_mmq_deferred_.store(total_bytes > 0, std::memory_order_release);
+    }
+    void set_mqx_resident_for_test(void* p) { mqx_ = p; }
+    void* mqx_ptr() const { return mqx_; }
+    void set_held_x_for_test(const float* x, const void* xq) {
+        held_x_ = x;
+        held_xq_ = xq;
+    }
+    const void* held_xq_ptr() const { return held_xq_; }
+    void call_ensure_deferred_mmq() { ensure_metal_moe_mmq_buffers(); }
+    void call_ensure_mqx() { ensure_metal_mqx_buffer(); }
+    void call_release_deferred_mmq() { release_metal_moe_mmq_buffers(); }
+    void call_invalidate_graphs() { metal_invalidate_graphs(); }
+    void set_deferred_mmq_captured(bool v) { metal_moe_mmq_captured_.store(v, std::memory_order_release); }
+    bool deferred_mmq_captured() const { return metal_moe_mmq_captured_.load(std::memory_order_acquire); }
+    bool deferred_mmq_flag() const { return metal_moe_mmq_deferred_.load(std::memory_order_acquire); }
+    void* deferred_mmq_base() const { return metal_moe_mmq_base_; }
+    bool deferred_mmq_ptrs_cleared() const {
+        return gu_ == nullptr && hx_ == nullptr && dx_ == nullptr &&
+               mq_ == nullptr && mq2_ == nullptr && mqu_ == nullptr &&
+               (!metal_moe_mmq_has_mqx_ || mqx_ == nullptr);
+    }
+    bool deferred_mmq_ptrs_populated() const {
+        return gu_ != nullptr && hx_ != nullptr && dx_ != nullptr &&
+               mq_ != nullptr && mq2_ != nullptr && mqu_ != nullptr &&
+               (!metal_moe_mmq_has_mqx_ || mqx_ != nullptr);
+    }
+
+    // Scratch shrink/regrow fixture state (mirrors Qwen4::assign_scratch() batch-only pointers + score_floats_).
+    bool scratch_fixture_on = false;
+    bool fail_next_batch_scratch_alloc = false;
+    bool fail_next_non_few_scratch_alloc = false;
+    bool fail_next_few_scratch_alloc = false;
+    bool fail_all_scratch_alloc = false;
+    bool mock_bells = false;
+    int fail_drop_recordings_on_call = 0;  // 1-based call index to throw inside on_drop_recordings(); 0 = disabled
+    int drop_recordings_calls = 0;
+    size_t test_score_floats = 0;
+    float* test_score = nullptr;
+    float* test_awork = nullptr;
+    float* test_q8w = nullptr;
+    size_t test_work_halves = 0;
+    std::vector<float> test_tok_embd_;
+    std::vector<std::pair<int64_t, int>> eval_done_calls;
+    std::vector<int64_t> saved_mark_positions;
+    static constexpr size_t kTestBatchScoreFloats = 16384;
+    static constexpr size_t kTestFewScoreFloats = 2048;
+
+    void setup_scratch_shrink_fixture(int prompt_rows, uint64_t ram_bytes, int max_read_rows = 0) {
+        scratch_fixture_on = true;
+        opt_.metal_balanced = true;
+        opt_.metal_optimize = true;
+        opt_.dump = false;
+        opt_.window = 8;
+        opt_.batch = 0;
+        mock_total_ram = ram_bytes;
+        rows_ = prompt_rows;
+        read_rows_ = (max_read_rows > 0) ? max_read_rows : prompt_rows;
+        n_embd_ = 64;
+        n_ff_ = 128;
+        n_ff_exp_ = 64;
+        n_ff_shexp_ = 64;
+        n_expert_ = 6;
+        n_used_ = 2;
+        n_vocab_ = 256;
+        bf16_max_ = 4096;
+        h_logits_ = (float*) hmalloc((size_t) n_vocab_ * sizeof(float), "test h_logits");
+
+        // Dry-count batch layout
+        buf_rows_ = rows_;
+        scratch_ = nullptr;
+        scratch_at_ = 0;
+        shared_scratch();
+        assign_scratch();
+        const size_t batch_floats = scratch_at_;
+
+        // Dry-count few layout
+        buf_rows_ = strata::poly::kStageRows - 1;
+        scratch_ = nullptr;
+        scratch_at_ = 0;
+        shared_scratch();
+        assign_scratch();
+        const size_t few_floats = scratch_at_;
+
+        metal_scratch_batch_floats_ = batch_floats;
+        metal_scratch_few_floats_ = few_floats;
+        metal_scratch_cur_floats_ = batch_floats;
+        metal_scratch_shrink_eligible_ = (batch_floats > few_floats);
+        metal_scratch_is_few_ = false;
+
+        // Allocate initial full batch scratch_ (0 Turn-1 peak increase).
+        buf_rows_ = rows_;
+        scratch_ = static_cast<float*>(metal_alloc_scratch(batch_floats * sizeof(float)));
+        scratch_at_ = 0;
+        shared_scratch();
+        assign_scratch();
+        refresh_metal_logits_host();
+    }
+    void setup_short_read_fixture(int prompt_rows, uint64_t ram_bytes, int max_read_rows = 0) {
+        setup_scratch_shrink_fixture(prompt_rows, ram_bytes, max_read_rows);
+        if (!mmq_) mmq_ = std::make_unique<strata::poly::Mmq>();
+        metal_end_read_stage_free_env_ = 1;
+        mock_bells = false;
+        opt_.max_context = 4096;
+        kv_rows_ = 4096;
+        pos_ = 0;
+        state_n_ = 1;
+        lo_ = 0;
+        hi_ = 1;
+        n_layer_ = 1;
+        n_moe_ = 1;
+        n_expert_ = 6;
+        cached_ = 2;  // partial-cache (!all_cached()) -> moe_stage_min_rows() == 17
+        ahead_slots_ = 0;
+        card_far_ = false;
+        prompt_lends_ = false;
+        freeze_experts_ = true;
+        layers_.clear();
+        layers_.resize(1);
+        layers_[0].moe = false;
+        test_tok_embd_.assign((size_t) n_vocab_ * (size_t) n_embd_, 0.f);
+        tok_embd_ = reinterpret_cast<const uint8_t*>(test_tok_embd_.data());
+        tok_type_ = 0;
+        tok_row_ = (size_t) n_embd_ * sizeof(float);
+        h_r_ = (float*) hmalloc((size_t) rows_ * (size_t) n_embd_ * sizeof(float), "test h_r");
+        setup_deferred_mmq_fixture(128 * 1024, /*has_mqx=*/true);
+    }
+    void call_take_prompt(int need_rows) { take_prompt(need_rows); }
+    int cur_buf_rows() const { return buf_rows_; }
+    float* scratch_ptr() const { return scratch_; }
+    float* r_ptr() const { return r_; }
+    float* wf_ptr() const { return wf_; }
+    float* logits_ptr() const { return logits_; }
+    const float* logits_host_ptr() const { return logits_host_; }
+    const float* h_logits_ptr() const { return h_logits_; }
+    bool scratch_is_few() const { return metal_scratch_is_few_; }
+    size_t scratch_batch_bytes() const { return metal_scratch_batch_floats_ * sizeof(float); }
+    size_t scratch_few_bytes() const { return metal_scratch_few_floats_ * sizeof(float); }
+    size_t scratch_cur_bytes() const { return metal_scratch_cur_floats_ * sizeof(float); }
+    int test_scratch_target_rows(int need_rows) const { return metal_scratch_target_rows(need_rows); }
+    void set_rows_for_target_test(int r) { rows_ = r; }
+    uint64_t tracked_dev_bytes() const { return dev_alloc_bytes_; }
+    bool prompt_active_flag() const { return metal_prompt_active_; }
+    size_t prompt_shrunk_bytes_val() const { return metal_prompt_shrunk_bytes_; }
+    bool is_dev_tracked(void* p) const {
+        return std::find(dev_allocs_.begin(), dev_allocs_.end(), p) != dev_allocs_.end() ||
+               dev_alloc_sizes_.find(p) != dev_alloc_sizes_.end();
+    }
+    size_t test_compute_target(bool for_runtime_mind) {
+        return metal_compute_target_cache_bytes(for_runtime_mind);
+    }
+    void set_prompt_shrink(bool active, size_t shrunk_bytes) {
+        metal_prompt_active_ = active;
+        metal_prompt_shrunk_bytes_ = shrunk_bytes;
+    }
+    size_t slab_count() const { return metal_slabs_.size(); }
+    size_t cache_bytes() const { return metal_cache_bytes_; }
+    int64_t reseed_swaps_total() const { return metal_end_read_reseed_swaps_; }
+    bool slots_dirty() const { return slots_table_dirty_; }
+    void clear_slots_dirty() { slots_table_dirty_ = false; }
+    int64_t end_read_rows() const { return end_read_prompt_rows_; }
+    int64_t pool_prompt_rows() const { return prompt_rows_; }
+    const std::vector<float>& pool_prompt_use() const { return prompt_use_; }
+    Layer& layer_mut(int il) { return layers_[(size_t) il]; }
+
+    void add_broken_file_view(const uint8_t* base, size_t bytes) {
+        views_.push_back({base, bytes, "/nonexistent/strata_test_pread_fail_must_not_exist.gguf"});
+    }
+    void clear_file_views() { views_.clear(); }
+
+    void setup_reclaim_and_reseed_layers(bool with_draft) {
+        constexpr uint32_t kTypeQ8_0 = 8;
+        if (!mmq_) mmq_ = std::make_unique<strata::poly::Mmq>();
+        opt_.gpu_experts = true;
+        opt_.draft_cache_boost = 4.0f;
+        draft_ = with_draft;
+        n_layer_ = 1;
+        n_moe_ = with_draft ? 2 : 1;
+        n_expert_ = 6;
+        n_trade_ = with_draft ? 2 : 1;
+        layers_.clear();
+        layers_.resize((size_t) n_moe_);
+
+        const size_t l0_gu = 4096, l0_u = 4096, l0_d = 4096;
+        const size_t l0_slot = 16384;  // >= 4096 + 4096 + 4096 + 256 (kTail)
+        const size_t l1_gu = 8192, l1_u = 8192, l1_d = 8192;
+        const size_t l1_slot = 32768;  // distinct trade class 1
+        slot_max_ = with_draft ? l1_slot : l0_slot;
+
+        l0_backing_.assign((size_t) n_expert_ * (l0_gu + l0_u + l0_d), 0);
+        for (int e = 0; e < n_expert_; ++e) {
+            uint8_t* g = l0_backing_.data() + (size_t) e * l0_gu;
+            uint8_t* u = l0_backing_.data() + (size_t) n_expert_ * l0_gu + (size_t) e * l0_u;
+            uint8_t* d = l0_backing_.data() + (size_t) n_expert_ * (l0_gu + l0_u) + (size_t) e * l0_d;
+            std::memset(g, (int) (0x10 + e), l0_gu);
+            std::memset(u, (int) (0x30 + e), l0_u);
+            std::memset(d, (int) (0x50 + e), l0_d);
+        }
+        {
+            Layer& L0 = layers_[0];
+            L0.moe = true;
+            L0.gu_type = L0.u_type = L0.d_type = kTypeQ8_0;
+            L0.gu_bytes = L0.gu_stride = l0_gu;
+            L0.u_bytes = L0.u_stride = l0_u;
+            L0.d_bytes = l0_d;
+            L0.gu_step = l0_gu + l0_u;
+            L0.slot_bytes = l0_slot;
+            L0.trade = 0;
+            L0.exp_gate = l0_backing_.data();
+            L0.exp_up = l0_backing_.data() + (size_t) n_expert_ * l0_gu;
+            L0.exp_down = l0_backing_.data() + (size_t) n_expert_ * (l0_gu + l0_u);
+            L0.slot.assign((size_t) n_expert_, nullptr);
+        }
+
+        if (with_draft) {
+            l1_backing_.assign((size_t) n_expert_ * (l1_gu + l1_u + l1_d), 0);
+            for (int e = 0; e < n_expert_; ++e) {
+                uint8_t* g = l1_backing_.data() + (size_t) e * l1_gu;
+                uint8_t* u = l1_backing_.data() + (size_t) n_expert_ * l1_gu + (size_t) e * l1_u;
+                uint8_t* d = l1_backing_.data() + (size_t) n_expert_ * (l1_gu + l1_u) + (size_t) e * l1_d;
+                std::memset(g, (int) (0x70 + e), l1_gu);
+                std::memset(u, (int) (0x90 + e), l1_u);
+                std::memset(d, (int) (0xB0 + e), l1_d);
+            }
+            Layer& L1 = layers_[1];
+            L1.moe = true;
+            L1.gu_type = L1.u_type = L1.d_type = kTypeQ8_0;
+            L1.gu_bytes = L1.gu_stride = l1_gu;
+            L1.u_bytes = L1.u_stride = l1_u;
+            L1.d_bytes = l1_d;
+            L1.gu_step = l1_gu + l1_u;
+            L1.slot_bytes = l1_slot;
+            L1.trade = 1;
+            L1.exp_gate = l1_backing_.data();
+            L1.exp_up = l1_backing_.data() + (size_t) n_expert_ * l1_gu;
+            L1.exp_down = l1_backing_.data() + (size_t) n_expert_ * (l1_gu + l1_u);
+            L1.slot.assign((size_t) n_expert_, nullptr);
+        }
+
+        const size_t total_slots = layers_.size() * (size_t) n_expert_;
+        use_.assign(total_slots, 0);
+        prior_.assign(total_slots, 0);
+        recent_.assign(total_slots, 0.f);
+        coming_.assign(total_slots, 0);
+        prompt_use_.assign(total_slots, 77.f);
+        prompt_rows_ = 4096;
+        end_read_prompt_use_.assign(total_slots, 0.f);
+        end_read_prompt_rows_ = 0;
+        metal_free_slots_.assign((size_t) n_trade_, {});
+        metal_slabs_.clear();
+        metal_cache_bytes_ = 0;
+        exp_ = nullptr;
+        exp_at_ = 0;
+        cached_ = 0;
+    }
+
+    void populate_slab(int il, const std::vector<int>& experts) {
+        Layer& L = layers_[(size_t) il];
+        const size_t cap = experts.size() * L.slot_bytes + strata::poly::kTail;
+        uint8_t* base = (uint8_t*) dmalloc(cap, "test metal slab");
+        MetalExpertSlab slab{base, cap, 0};
+        for (int e : experts) {
+            uint8_t* dst = slab.base + slab.used;
+            slab.used += L.slot_bytes;
+            uint8_t* hv = static_cast<uint8_t*>(strata::gpu::host_view(dst));
+            require(hv != nullptr, "test slab host_view must be non-null");
+            std::memcpy(hv, L.exp_gate + (size_t) e * L.gu_stride, L.gu_bytes);
+            std::memcpy(hv + L.gu_bytes, L.exp_up + (size_t) e * L.u_stride, L.u_bytes);
+            std::memcpy(hv + L.gu2(), L.exp_down + (size_t) e * L.d_bytes, L.d_bytes);
+            L.slot[(size_t) e] = dst;
+            ++cached_;
+            exp_at_ += L.slot_bytes;
+        }
+        metal_slabs_.push_back(slab);
+        metal_cache_bytes_ += cap;
+        if (!exp_) exp_ = base;
+    }
+
+    void set_end_read_prompt(int64_t rows, int il, int e, float score, float rec = 0.f) {
+        end_read_prompt_rows_ = rows;
+        const size_t idx = (size_t) il * (size_t) n_expert_ + (size_t) e;
+        if (idx >= end_read_prompt_use_.size()) end_read_prompt_use_.resize(idx + 1, 0.f);
+        end_read_prompt_use_[idx] = score;
+        if (idx < recent_.size()) recent_[idx] = rec;
+    }
+
+    const uint8_t* l0_backing_ptr() const { return l0_backing_.data(); }
+    size_t l0_backing_bytes() const { return l0_backing_.size(); }
+
+protected:
+    MetalVmStats metal_vm_stats() const override { return mock_vm; }
+    uint64_t metal_now_ms() const override { return mock_now_ms; }
+    uint32_t metal_end_read_settle_sleep_ms() const noexcept override { return 0; }
+    std::optional<uint64_t> metal_host_available() const override { return mock_host; }
+    std::optional<uint64_t> metal_small_ram_host_avail() const override { return mock_host; }
+    uint64_t metal_host_total_bytes() const override { return mock_total_ram; }
+    size_t metal_current_allocated_bytes() const override {
+        if (use_real_alloc_delta) return mock_non_cache_metal + metal_cache_bytes_ + mock_extra_wired + (size_t) dev_alloc_bytes_;
+        return mock_non_cache_metal + metal_cache_bytes_;
+    }
+    void alloc_caches() override {}
+    void load_geometry() override {}
+    void load_layer(int) override {}
+    size_t recurrent_floats() const override { return 0; }
+    size_t card_row_bytes() const override { return 0; }
+    void save_card_rows(int64_t, int64_t, uint8_t*) override {}
+    void load_card_rows(const uint8_t*, int64_t, int64_t, int64_t, int64_t) override {}
+    void* metal_alloc_scratch(size_t bytes) override {
+        if (fail_all_scratch_alloc) {
+            throw std::runtime_error("injected double OOM for Metal scratch");
+        }
+        if (fail_next_batch_scratch_alloc && bytes == metal_scratch_batch_floats_ * sizeof(float)) {
+            fail_next_batch_scratch_alloc = false;
+            throw std::runtime_error("injected OOM for Metal batch scratch regrow");
+        }
+        if (fail_next_non_few_scratch_alloc && bytes != metal_scratch_few_floats_ * sizeof(float)) {
+            fail_next_non_few_scratch_alloc = false;
+            throw std::runtime_error("injected OOM for Metal sized scratch regrow");
+        }
+        if (fail_next_few_scratch_alloc && bytes == metal_scratch_few_floats_ * sizeof(float)) {
+            fail_next_few_scratch_alloc = false;
+            throw std::runtime_error("injected OOM for Metal few scratch shrink");
+        }
+        return dmalloc(bytes, "scratch");
+    }
+    bool bells() const override { return mock_bells; }
+    void on_eval_done(int64_t pos0, int n) override { eval_done_calls.push_back({pos0, n}); }
+    void on_drop_recordings() override {
+        ++drop_recordings_calls;
+        if (fail_drop_recordings_on_call > 0 && drop_recordings_calls == fail_drop_recordings_on_call) {
+            fail_drop_recordings_on_call = 0;
+            throw std::runtime_error("injected shrink failure inside metal_proactive_prompt_headroom");
+        }
+    }
+    bool scratch_layouts() const override { return scratch_fixture_on; }
+    void assign_scratch() override {
+        if (!scratch_fixture_on) return;
+        const size_t sf = (buf_rows_ >= strata::poly::kStageRows) ? kTestBatchScoreFloats : kTestFewScoreFloats;
+        test_score = fbuf(sf);
+        if (scratch_ != nullptr) test_score_floats = sf;
+        if (buf_rows_ >= strata::poly::kStageRows) {
+            test_awork = fbuf((size_t) buf_rows_ * 64);
+            test_work_halves = 2048;
+            test_q8w = fbuf(test_work_halves);
+        } else {
+            test_awork = nullptr;
+            test_q8w = nullptr;
+            test_work_halves = 0;
+        }
+    }
+    int widest() const override { return 1; }
+    int streams() const override { return 1; }
+    void layer_head(Layer&, int, int) override {}
+    void layer_tail(Layer&, int, int) override {}
+    void output_rows(int, int, float*) override {}
+    void route(int, const float*, int32_t, int*, float*, float*) const override {}
+    void moe_shared(const Layer&, int, int) override {}
+    void save_layer(int, int64_t pos, uint8_t*) override { saved_mark_positions.push_back(pos); }
+
+private:
+    std::vector<uint8_t> l0_backing_;
+    std::vector<uint8_t> l1_backing_;
+};
+
+void test_metal_temp_stage_reclaim_and_reseed() {
+    constexpr size_t KiB = size_t(1) << 10;
+    constexpr size_t MiB = size_t(1) << 20;
+    constexpr uint64_t GiB = uint64_t(1) << 30;
+
+    // 1. STRATA_METAL_END_READ_STAGE_FREE lifecycle: release in end_read(), 0 double-count in
+    //    post_cache_vram_breakdown(), lazy re-alloc in ensure_stage(), and opt-out / >18 GiB / ahead_slots_ guards.
+    {
+        MetalEndReadTestEngine eng;
+        const size_t st_bytes = 256 * KiB;
+        eng.setup_temp_stage_fixture(st_bytes, 16 * GiB, /*env_mode=*/-1);
+        require(eng.stage_temp_enabled(), "16 GiB balanced Metal auto-enables temp stage_");
+        eng.mock_total_ram = 18 * GiB;
+        require(eng.stage_temp_enabled(), "18 GiB (<= 16 GB tier max) auto-enables temp stage_");
+        eng.mock_total_ram = 16 * GiB;
+        require(eng.end_read_unclamp_enabled(), "16 GiB balanced Metal auto-enables end-read unclamp");
+        eng.mock_total_ram = 24 * GiB;
+        require(!eng.end_read_unclamp_enabled(), "24 GiB (> 18 GiB whitelist) defaults end-read unclamp OFF");
+        eng.set_unclamp_env(1);
+        require(eng.end_read_unclamp_enabled(), "STRATA_METAL_END_READ_UNCLAMP=1 opts in on > 18 GiB");
+        eng.set_unclamp_env(0);
+        eng.mock_total_ram = 16 * GiB;
+        require(!eng.end_read_unclamp_enabled(), "STRATA_METAL_END_READ_UNCLAMP=0 rolls back on 16 GiB");
+        eng.set_unclamp_env(-1);
+
+        // Before initial ensure_stage(): post_cache_vram_breakdown() still reserves stage_narrow_.
+        require(eng.stage_ptr() == nullptr && !eng.stage_temp_released(), "initial stage_ is null and not released");
+        require(eng.post_cache_vram_breakdown().stage == st_bytes + 256 + strata::poly::kTail,
+                "pre-load post_cache_vram_breakdown must reserve stage_narrow_");
+
+        // Allocate stage_ (like load()), verify tracked in dev_allocs_ and breakdown.stage == 0.
+        eng.call_ensure_stage();
+        uint8_t* first_ptr = eng.stage_ptr();
+        require(first_ptr != nullptr && !eng.stage_temp_released(), "ensure_stage allocates stage_");
+        require(eng.is_dev_tracked(first_ptr), "stage_ must be tracked in dev_allocs_/dev_alloc_sizes_");
+        require(eng.post_cache_vram_breakdown().stage == 0, "allocated stage_ must not be double-counted");
+
+        // Release in end_read(): removed from dev_allocs_, stage_==nullptr, AND breakdown.stage MUST stay 0!
+        eng.end_read(/*allow_refill=*/false);
+        require(eng.stage_ptr() == nullptr && eng.stage_temp_released(), "end_read must release temp stage_ on 16 GiB");
+        require(!eng.is_dev_tracked(first_ptr), "released stage_ must be removed from dev_allocs_ and dev_alloc_sizes_");
+        require(eng.post_cache_vram_breakdown().stage == 0,
+                "post_cache_vram_breakdown().stage must be 0 when stage_ is intentionally released for Decode");
+
+        // Verify metal_compute_target_cache_bytes() does NOT deduct stage_narrow_ after release!
+        const size_t target_released = eng.test_compute_target(/*for_runtime_mind=*/false);
+        // Re-allocate lazily on Turn 2 prefill via ensure_stage().
+        eng.call_ensure_stage();
+        uint8_t* second_ptr = eng.stage_ptr();
+        require(second_ptr != nullptr && !eng.stage_temp_released(), "Turn 2 ensure_stage re-allocates stage_");
+        require(eng.is_dev_tracked(second_ptr), "re-allocated stage_ must be tracked in dev_allocs_");
+        const size_t target_allocated = eng.test_compute_target(/*for_runtime_mind=*/false);
+        require(target_released >= target_allocated,
+                "target cache bytes after temp stage_ release must never be lower due to stage double-counting");
+
+        // STRATA_METAL_END_READ_STAGE_FREE=0 keeps stage_ resident across end_read().
+        eng.set_stage_temp_env(0);
+        require(!eng.stage_temp_enabled(), "STRATA_METAL_END_READ_STAGE_FREE=0 must disable temp stage_");
+        eng.end_read(/*allow_refill=*/false);
+        require(eng.stage_ptr() == second_ptr && !eng.stage_temp_released(),
+                "STRATA_METAL_END_READ_STAGE_FREE=0 must keep stage_ resident");
+
+        // > 18 GiB (including 24 GiB and 36 GiB) keeps stage_ resident by default (-1), and releases when opted in (1).
+        eng.mock_total_ram = 24 * GiB;
+        eng.set_stage_temp_env(-1);
+        require(!eng.stage_temp_enabled(), "24 GiB (> 18 GiB whitelist) must keep stage_ resident by default");
+        eng.end_read(/*allow_refill=*/false);
+        require(eng.stage_ptr() == second_ptr, "24 GiB default must not release stage_");
+
+        eng.mock_total_ram = 36 * GiB;
+        require(!eng.stage_temp_enabled(), "36 GiB must keep stage_ resident by default");
+        eng.end_read(/*allow_refill=*/false);
+        require(eng.stage_ptr() == second_ptr, "36 GiB default must not release stage_");
+
+        eng.set_stage_temp_env(1);
+        require(eng.stage_temp_enabled(), "STRATA_METAL_END_READ_STAGE_FREE=1 opts in on > 18 GiB");
+        // ahead_slots_ > 0 must block temp release even when env=1!
+        eng.set_ahead_slots(4);
+        require(!eng.stage_temp_enabled(), "ahead_slots_ > 0 must block temp stage_ release");
+        eng.end_read(/*allow_refill=*/false);
+        require(eng.stage_ptr() == second_ptr, "ahead_slots_ > 0 must never null stage_");
+        eng.set_ahead_slots(0);
+        eng.end_read(/*allow_refill=*/false);
+        require(eng.stage_ptr() == nullptr && eng.stage_temp_released(),
+                "explicit STRATA_METAL_END_READ_STAGE_FREE=1 releases stage_ when ahead_slots_==0");
+    }
+
+    // 1b. Proactive headroom check in ensure_stage(): when cur + need > small_cap on 16 GiB with
+    //     metal_stage_temp_released_ == true, ensure_stage() shrinks slabs BEFORE dmalloc without recursing.
+    {
+        MetalEndReadTestEngine eng;
+        eng.mock_total_ram = 16 * GiB;
+        eng.setup_reclaim_and_reseed_layers(/*with_draft=*/false);
+        eng.populate_slab(0, {0, 1});
+        eng.populate_slab(0, {2, 3});
+        require(eng.slab_count() == 2 && eng.cached_experts() == 4, "two slabs populated before proactive check");
+        const size_t st_bytes = 256 * KiB;
+        eng.set_stage_sizes(st_bytes);
+        eng.call_ensure_stage();
+        eng.end_read(/*allow_refill=*/false);
+        require(eng.stage_ptr() == nullptr && eng.stage_temp_released(), "temp stage_ released before Turn 2");
+
+        const size_t cap = eng.small_ram_cap();
+        require(cap != SIZE_MAX, "16 GiB must have finite small_ram_cap()");
+        // Set mock_non_cache_metal so cur + stage_need exceeds small_cap by ~1 slab.
+        eng.use_real_alloc_delta = false;
+        eng.mock_non_cache_metal = cap - eng.cache_bytes() - 64 * KiB;
+        eng.call_ensure_stage();
+        require(eng.stage_ptr() != nullptr && !eng.stage_temp_released(), "ensure_stage() re-allocates stage_ cleanly");
+        require(eng.slab_count() < 2 && eng.cached_experts() < 4,
+                "ensure_stage() must proactively shrink expert slabs when cur + need > small_cap");
+    }
+
+    // 1c. Proactive headroom check in ensure_stage() accounts for metal_host_footprint_bytes() AND
+    //     metal_external_reserve_bytes() even when cur + need <= small_cap!
+    {
+        MetalEndReadTestEngine eng;
+        eng.mock_total_ram = 16 * GiB;
+        eng.setup_reclaim_and_reseed_layers(/*with_draft=*/false);
+        eng.populate_slab(0, {0, 1});
+        eng.populate_slab(0, {2, 3});
+        const size_t st_bytes = 256 * KiB;
+        eng.set_stage_sizes(st_bytes);
+        eng.call_ensure_stage();
+        eng.end_read(/*allow_refill=*/false);
+        require(eng.stage_ptr() == nullptr && eng.stage_temp_released(), "temp stage_ released before 1c check");
+
+        const size_t cap = eng.small_ram_cap();
+        const size_t host_own = 512 * MiB;
+        const size_t ext_res = 256 * MiB;
+        eng.set_host_pool_bytes(host_own);
+        eng.set_external_reserve_mib(/*asked_mib=*/256, /*vram_res_mib=*/512);  // ext_res = 256 MiB
+        eng.use_real_alloc_delta = false;
+        // cur + need is well below small_cap (by ~768 MiB - stage), yet cur + host_own + need > small_cap - ext_res!
+        eng.mock_non_cache_metal = cap - ext_res - host_own - eng.cache_bytes() - 64 * KiB;
+        const size_t cur = eng.mock_non_cache_metal + eng.cache_bytes();
+        require(cur + st_bytes + 256 + strata::poly::kTail <= cap,
+                "precondition: cur + need must be <= raw small_cap");
+        eng.call_ensure_stage();
+        require(eng.stage_ptr() != nullptr && !eng.stage_temp_released(), "1c ensure_stage() re-allocates cleanly");
+        require(eng.slab_count() < 2 && eng.cached_experts() < 4,
+                "ensure_stage() must proactively shrink when cur + host_own + need > small_cap - ext_res");
+    }
+
+    // 1d. Proactive headroom check in ensure_stage() enforces opt_.max_vram_mib even on > 24 GiB (small_cap==SIZE_MAX).
+    {
+        MetalEndReadTestEngine eng;
+        eng.mock_total_ram = 36 * GiB;
+        eng.set_stage_temp_env(1);
+        eng.setup_reclaim_and_reseed_layers(/*with_draft=*/false);
+        eng.populate_slab(0, {0, 1});
+        eng.populate_slab(0, {2, 3});
+        const size_t st_bytes = 256 * KiB;
+        eng.set_stage_sizes(st_bytes);
+        eng.call_ensure_stage();
+        eng.end_read(/*allow_refill=*/false);
+        require(eng.stage_ptr() == nullptr && eng.stage_temp_released(), "temp stage_ released before 1d check");
+        require(eng.small_ram_cap() == SIZE_MAX, "36 GiB must have SIZE_MAX small_ram_cap()");
+
+        const int vram_cap_mib = 4096;
+        const size_t vram_cap = size_t(vram_cap_mib) << 20;
+        eng.set_max_vram_mib(vram_cap_mib);
+        eng.use_real_alloc_delta = false;
+        eng.mock_non_cache_metal = vram_cap - eng.cache_bytes() - 64 * KiB;
+        eng.call_ensure_stage();
+        require(eng.stage_ptr() != nullptr && !eng.stage_temp_released(), "1d ensure_stage() re-allocates cleanly");
+        require(eng.slab_count() < 2 && eng.cached_experts() < 4,
+                "ensure_stage() must proactively shrink when cur + need > max_vram_mib");
+    }
+
+    // 2. end_read(allow_refill) unclamped safe reclaim + allow_refill=false skip (cancel / BYIELD).
+    {
+        MetalEndReadTestEngine eng;
+        eng.mock_total_ram = 16 * GiB;
+        eng.setup_reclaim_and_reseed_layers(/*with_draft=*/false);
+        eng.populate_slab(0, {0, 1});  // 2 of 6 experts resident
+        eng.set_stage_sizes(64 * KiB);
+        eng.call_ensure_stage();
+        require(eng.stage_ptr() != nullptr, "stage_ allocated before cancel test");
+
+        // (a) Cancel / BYIELD (allow_refill=false): releases temp stage_, MUST NOT grow expert cache!
+        eng.set_prompt_shrink(/*active=*/true, size_t(2157) * MiB);
+        eng.end_read(/*allow_refill=*/false);
+        require(eng.stage_ptr() == nullptr, "end_read(false) must still release temp stage_");
+        require(eng.cached_experts() == 2, "end_read(false) must NEVER stall on SSD expert reload");
+
+        // (b) Normal completion (allow_refill=true): shrunk_during_prompt (2157 MiB) > freed_prompt (~64 KiB)
+        //     reclaims all 4 remaining experts cleanly up to unclamped safe target!
+        eng.call_ensure_stage();
+        eng.set_prompt_shrink(/*active=*/true, size_t(2157) * MiB);
+        eng.end_read(/*allow_refill=*/true);
+        require(eng.stage_ptr() == nullptr, "end_read(true) releases temp stage_");
+        require(eng.cached_experts() == 6,
+                "end_read(true) must grow back up to unclamped safe target after mid-prefill shrink");
+    }
+
+    // 3. Post-prefill hot-expert warm-reseed: trade-class matching, draft boost, 2.0x hysteresis,
+    //    0 new VRAM slabs, prompt_use_ isolation, pread failure preservation, rollback & max cap.
+    {
+        MetalEndReadTestEngine eng;
+        eng.mock_total_ram = 16 * GiB;
+        eng.setup_reclaim_and_reseed_layers(/*with_draft=*/true);
+        // Layer 0 (trade 0): 0,1,2 resident; 3,4,5 cold.
+        // Layer 1 (draft, trade 1, boost=4.0x): 0,1 resident; 2,3,4,5 cold.
+        eng.populate_slab(0, {0, 1, 2});
+        eng.populate_slab(1, {0, 1});
+        // STRATA_METAL_END_READ_RESEED is strictly opt-in: default OFF on ALL hardware tiers (16/18/24/36 GiB);
+        // explicit =1 enables, =0 disables.
+        eng.set_reseed_env(-1);
+        eng.mock_total_ram = 16 * GiB;
+        require(!eng.end_read_reseed_enabled(), "16 GiB balanced Metal must default end-read warm-reseed OFF");
+        eng.mock_total_ram = 18 * GiB;
+        require(!eng.end_read_reseed_enabled(), "18 GiB must default end-read warm-reseed OFF");
+        eng.mock_total_ram = 24 * GiB;
+        require(!eng.end_read_reseed_enabled(), "24 GiB must default end-read warm-reseed OFF");
+        eng.mock_total_ram = 36 * GiB;
+        require(!eng.end_read_reseed_enabled(), "36 GiB must default end-read warm-reseed OFF");
+        eng.set_reseed_env(0);
+        eng.mock_total_ram = 16 * GiB;
+        require(!eng.end_read_reseed_enabled(), "STRATA_METAL_END_READ_RESEED=0 must disable warm-reseed");
+        // Verify default (-1) performs 0 swaps E2E on 16 GiB even with a hot 4096-row prompt.
+        eng.set_reseed_env(-1);
+        eng.set_end_read_prompt(4096, 0, 0, 0.f, 0.f);
+        eng.set_end_read_prompt(4096, 0, 3, 80.f, 0.f);
+        eng.end_read(/*allow_refill=*/true);
+        require(eng.reseed_swaps_total() == 0 && eng.layer_mut(0).slot[3] == nullptr,
+                "default unset STRATA_METAL_END_READ_RESEED must perform 0 warm-reseed swaps on 16 GiB");
+        // Explicit opt-in (=1) enables on both 16 GiB and > 18 GiB.
+        eng.set_reseed_env(1);
+        eng.mock_total_ram = 24 * GiB;
+        require(eng.end_read_reseed_enabled(), "STRATA_METAL_END_READ_RESEED=1 opts in on 24 GiB");
+        eng.mock_total_ram = 16 * GiB;
+        require(eng.end_read_reseed_enabled(), "STRATA_METAL_END_READ_RESEED=1 opts in on 16 GiB");
+        uint8_t* const orig_l0_e0 = eng.layer_mut(0).slot[0];
+        uint8_t* const orig_l0_e1 = eng.layer_mut(0).slot[1];
+        uint8_t* const orig_l1_e0 = eng.layer_mut(1).slot[0];
+        const size_t slabs0 = eng.slab_count();
+        const size_t bytes0 = eng.cache_bytes();
+        const int cached0 = eng.cached_experts();
+
+        // Layer 0 scores: res e0=0, e1=10, e2=100; non-res e3=80 (> 0*2 -> swap e0), e4=20 (== 10*2 -> no swap), e5=5 (no swap).
+        eng.set_end_read_prompt(4096, 0, 0, 0.f, 0.f);
+        eng.set_end_read_prompt(4096, 0, 1, 10.f, 0.f);
+        eng.set_end_read_prompt(4096, 0, 2, 100.f, 0.f);
+        eng.set_end_read_prompt(4096, 0, 3, 80.f, 0.f);
+        eng.set_end_read_prompt(4096, 0, 4, 20.f, 0.f);
+        eng.set_end_read_prompt(4096, 0, 5, 5.f, 0.f);
+
+        // Layer 1 (draft boost 4.0x): res e0=(0 + 0.5*4)*4=8, e1=20*4=80;
+        // non-res e3=50*4=200 (> 8*2 -> swap e0), e2=40*4=160 (== 80*2 -> exact 2.0x boundary, protected!).
+        eng.set_end_read_prompt(4096, 1, 0, 0.f, 4.f);
+        eng.set_end_read_prompt(4096, 1, 1, 20.f, 0.f);
+        eng.set_end_read_prompt(4096, 1, 2, 40.f, 0.f);
+        eng.set_end_read_prompt(4096, 1, 3, 50.f, 0.f);
+
+        eng.clear_slots_dirty();
+        eng.end_read(/*allow_refill=*/true);
+
+        require(eng.slab_count() == slabs0 && eng.cache_bytes() == bytes0 && eng.cached_experts() == cached0,
+                "warm-reseed must be strictly in-place (0 new VRAM slabs/bytes)");
+        require(eng.reseed_swaps_total() == 2, "expected exactly 2 warm-reseed swaps (L0 e3->e0, L1 e3->e0)");
+        require(eng.slots_dirty(), "warm-reseed must mark slots_table_dirty_");
+        require(eng.end_read_rows() == 0, "warm-reseed must clear end_read_prompt_rows_");
+        // Verify pool_reseed()'s own prompt_use_ and prompt_rows_ were NOT touched!
+        require(eng.pool_prompt_rows() == 4096, "warm-reseed must not disturb pool_reseed() prompt_rows_");
+        for (float v : eng.pool_prompt_use()) {
+            require(v == 77.f, "warm-reseed must not disturb pool_reseed() prompt_use_");
+        }
+        // Verify exact in-place slot handoff and payload bytes.
+        require(eng.layer_mut(0).slot[3] == orig_l0_e0 && eng.layer_mut(0).slot[0] == nullptr,
+                "L0 expert 3 must inherit L0 expert 0's exact VRAM slot");
+        require(eng.layer_mut(0).slot[1] == orig_l0_e1 && eng.layer_mut(0).slot[4] == nullptr,
+                "L0 expert 1 must be protected by strict > 2.0x hysteresis (20 <= 10*2)");
+        require(eng.layer_mut(1).slot[3] == orig_l1_e0 && eng.layer_mut(1).slot[0] == nullptr,
+                "draft L1 expert 3 must inherit L1 expert 0's exact VRAM slot");
+        require(eng.layer_mut(1).slot[1] != nullptr && eng.layer_mut(1).slot[2] == nullptr,
+                "draft L1 expert 1 must be protected by strict > 2.0x hysteresis (160 <= 80*2)");
+
+        const uint8_t* hv0 = static_cast<const uint8_t*>(strata::gpu::host_view(eng.layer_mut(0).slot[3]));
+        require(hv0 != nullptr && hv0[0] == 0x13 && hv0[4096] == 0x33 && hv0[8192] == 0x53,
+                "L0 expert 3 gate/up/down bytes must be copied cleanly into slab slot");
+        const uint8_t* hv1 = static_cast<const uint8_t*>(strata::gpu::host_view(eng.layer_mut(1).slot[3]));
+        require(hv1 != nullptr && hv1[0] == 0x73 && hv1[8192] == 0x93 && hv1[16384] == 0xB3,
+                "L1 expert 3 gate/up/down bytes must be copied cleanly into slab slot");
+        // Verify recent_ hysteresis bump so Turn-2 follow() does not immediately bounce evicted experts back in.
+        require(eng.recent_of(0, 3) >= eng.recent_of(0, 0) + 1.0f,
+                "warm-reseed must set recent_[in] >= recent_[out] + 1.0f for L0 swap");
+        require(eng.recent_of(1, 3) >= eng.recent_of(1, 0) + 1.0f,
+                "warm-reseed must set recent_[in] >= recent_[out] + 1.0f for draft L1 swap (5.0 >= 4.0 + 1.0)");
+
+        // (3b) pread failure preservation: broken FileView must keep old resident slot & bytes 100% untouched!
+        eng.add_broken_file_view(eng.l0_backing_ptr(), eng.l0_backing_bytes());
+        std::vector<uint8_t> saved_e1(16384);
+        std::memcpy(saved_e1.data(), strata::gpu::host_view(orig_l0_e1), saved_e1.size());
+        eng.set_end_read_prompt(4096, 0, 1, 0.f, 0.f);
+        eng.set_end_read_prompt(4096, 0, 4, 500.f, 0.f);
+        eng.end_read(/*allow_refill=*/true);
+        require(eng.reseed_swaps_total() == 2, "failed pread must not count as applied swap");
+        require(eng.layer_mut(0).slot[1] == orig_l0_e1 && eng.layer_mut(0).slot[4] == nullptr,
+                "failed pread must leave old resident slot pointer intact");
+        require(std::memcmp(saved_e1.data(), strata::gpu::host_view(orig_l0_e1), saved_e1.size()) == 0,
+                "failed pread must leave old resident slot bytes completely untouched");
+        eng.clear_file_views();
+
+        // (3c) STRATA_METAL_END_READ_RESEED=0 rollback skips completely.
+        eng.set_reseed_env(0);
+        eng.set_end_read_prompt(4096, 0, 1, 0.f, 0.f);
+        eng.set_end_read_prompt(4096, 0, 4, 500.f, 0.f);
+        eng.end_read(/*allow_refill=*/true);
+        require(eng.reseed_swaps_total() == 2 && eng.layer_mut(0).slot[4] == nullptr,
+                "STRATA_METAL_END_READ_RESEED=0 must disable warm-reseed");
+
+        // (3d) STRATA_METAL_END_READ_RESEED_MAX=1 caps replacements to 1 even with 2 eligible pairs,
+        //      and draft_cache_boost (4.0x) lets draft L1 e2 (raw 40 -> boosted 160) beat trunk L0 e5 (raw 100)!
+        eng.set_reseed_env(1);
+        eng.set_reseed_max(1);
+        eng.set_end_read_prompt(4096, 0, 1, 0.f, 0.f);
+        eng.set_end_read_prompt(4096, 0, 2, 0.f, 0.f);
+        eng.set_end_read_prompt(4096, 0, 5, 100.f, 0.f);
+        eng.set_end_read_prompt(4096, 1, 1, 0.f, 0.f);
+        eng.set_end_read_prompt(4096, 1, 2, 40.f, 0.f);  // boosted 40 * 4 = 160 > trunk 100!
+        eng.end_read(/*allow_refill=*/true);
+        require(eng.reseed_swaps_total() == 3, "STRATA_METAL_END_READ_RESEED_MAX=1 must apply exactly 1 swap");
+        require(eng.layer_mut(1).slot[2] != nullptr && eng.layer_mut(0).slot[5] == nullptr,
+                "max=1 with draft_cache_boost=4.0x must pick boosted draft L1 e2 over trunk L0 e5");
+    }
+
+    // 4. DqStore release helper tier gate + end_read() lease safety + deferred MMQ Turn-2 cycle / capture guard.
+    {
+        namespace md = strata::poly::metal_detail;
+        struct OverrideGuard {
+            ~OverrideGuard() {
+                md::set_dq_store_release_for_test(-1);
+                md::set_hw_topo_override_for_test(nullptr);
+            }
+        } ov_guard;
+
+        md::MetalHwTopo topo = md::hw_topo();
+
+        md::set_dq_store_release_for_test(-1);
+        topo.host_ram_bytes = 16 * GiB;
+        md::set_hw_topo_override_for_test(&topo);
+        require(md::dq_store_release_on_end_read_enabled(), "16 GiB defaults dq_store_release ON");
+
+        topo.host_ram_bytes = 18 * GiB;
+        md::set_hw_topo_override_for_test(&topo);
+        require(md::dq_store_release_on_end_read_enabled(), "18 GiB defaults dq_store_release ON");
+
+        topo.host_ram_bytes = 24 * GiB;
+        md::set_hw_topo_override_for_test(&topo);
+        const bool legacy_955 = strata::poly::metal_moe_mpp_a10_mode() >= 3 ||
+                                md::dense_i8_splitk_small_n_enabled() ||
+                                strata::poly::metal_gr_prefill_i8_enabled();
+        require(md::dq_store_release_on_end_read_enabled() == legacy_955,
+                "24 GiB unset preserves #955 dq_store_release condition");
+
+        md::set_dq_store_release_for_test(1);
+        require(md::dq_store_release_on_end_read_enabled(), "override=1 enables dq_store_release on 24 GiB");
+
+        topo.host_ram_bytes = 16 * GiB;
+        md::set_hw_topo_override_for_test(&topo);
+        md::set_dq_store_release_for_test(0);
+        require(!md::dq_store_release_on_end_read_enabled(), "override=0 disables dq_store_release on 16 GiB");
+
+        // Verify active RAII lease blocks end_read() release and unleased end_read() releases cleanly.
+        md::set_dq_store_release_for_test(1);
+        MetalEndReadTestEngine eng;
+        eng.setup_temp_stage_fixture(256 * KiB, 16 * GiB, /*env_mode=*/0);
+        md::DqStoreLease lease = md::dq_store_ensure_leased(2 * MiB, eng.stream_ptr());
+        require(static_cast<bool>(lease) && md::dq_store_cap_bytes() >= 2 * MiB,
+                "dq_store_ensure_leased allocates DqStore");
+        eng.end_read(/*allow_refill=*/false);
+        require(md::dq_store_cap_bytes() >= 2 * MiB, "active DqStoreLease must block end_read() release");
+        lease.reset();
+        eng.end_read(/*allow_refill=*/false);
+        require(md::dq_store_cap_bytes() == 0 && md::dq_store_retired_bytes() == 0,
+                "unleased end_read() must release DqStore");
+
+        // Verify deferred MMQ (7-slot incl. mqx_) materialize -> end_read() release -> Turn-2 re-materialize -> capture pin guard.
+        eng.setup_deferred_mmq_fixture(64 * KiB, /*has_mqx=*/true);
+        require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr && eng.mqx_ptr() == nullptr,
+                "deferred MMQ (7-slot) fixture starts unmaterialized with mqx_==nullptr");
+        eng.call_ensure_mqx();
+        void* mmq_p1 = eng.deferred_mmq_base();
+        require(!eng.deferred_mmq_flag() && mmq_p1 != nullptr && eng.deferred_mmq_ptrs_populated(),
+                "Turn-1 ensure_metal_mqx_buffer() materializes and populates all 7 pointers incl. mqx_");
+        require(eng.is_dev_tracked(mmq_p1), "materialized deferred MMQ base must be tracked");
+        // Populate held_xq_ pointing to mqx_ and verify end_read() drops held_xq_ to avoid dangling pointer.
+        const float dummy_x = 1.0f;
+        eng.set_held_x_for_test(&dummy_x, eng.mqx_ptr());
+        eng.end_read(/*allow_refill=*/false);
+        require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr && eng.deferred_mmq_ptrs_cleared(),
+                "end_read() releases uncaptured deferred MMQ and resets deferred flag/pointers incl. mqx_");
+        require(eng.held_xq_ptr() == nullptr, "release_metal_moe_mmq_buffers() must clear held_xq_ when freeing mqx_");
+        require(!eng.is_dev_tracked(mmq_p1), "released deferred MMQ base must be untracked");
+
+        eng.call_ensure_deferred_mmq();
+        void* mmq_p2 = eng.deferred_mmq_base();
+        require(!eng.deferred_mmq_flag() && mmq_p2 != nullptr && eng.deferred_mmq_ptrs_populated(),
+                "Turn-2 ensure_metal_moe_mmq_buffers() re-materializes cleanly");
+        eng.set_deferred_mmq_captured(true);
+        eng.end_read(/*allow_refill=*/false);
+        require(!eng.deferred_mmq_flag() && eng.deferred_mmq_base() == mmq_p2 && eng.deferred_mmq_ptrs_populated(),
+                "captured deferred MMQ must stay resident across end_read()");
+        eng.set_deferred_mmq_captured(false);
+        eng.call_release_deferred_mmq();
+        require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr && eng.deferred_mmq_ptrs_cleared(),
+                "uncaptured release_metal_moe_mmq_buffers() frees deferred MMQ after clearing capture flag");
+
+        // Verify already-materialized mqx_ gets pinned when ensure_metal_mqx_buffer() runs during stream capture,
+        // stays pinned across end_read(), and gets unpinned after metal_invalidate_graphs() so end_read() frees it.
+        eng.call_ensure_deferred_mmq();
+        void* mmq_p3 = eng.deferred_mmq_base();
+        require(!eng.deferred_mmq_flag() && mmq_p3 != nullptr && !eng.deferred_mmq_captured(),
+                "already-materialized MMQ starts uncaptured before capture");
+        {
+            auto s = static_cast<strata::gpu::Stream>(eng.stream_ptr());
+            require(strata::gpu::begin_capture(s) == strata::gpu::kSuccess, "begin_capture for mqx pin check");
+            eng.call_ensure_mqx();
+            strata::gpu::Graph gr{};
+            require(strata::gpu::end_capture(s, &gr) == strata::gpu::kSuccess, "end_capture for mqx pin check");
+            if (gr) strata::gpu::graph_destroy(gr);
+        }
+        require(eng.deferred_mmq_captured(),
+                "already-materialized mqx_ must be pinned when ensure_metal_mqx_buffer() runs during stream capture");
+        eng.end_read(/*allow_refill=*/false);
+        require(eng.deferred_mmq_base() == mmq_p3 && eng.deferred_mmq_ptrs_populated(),
+                "pinned already-materialized MMQ must stay resident across end_read()");
+        eng.call_invalidate_graphs();
+        require(!eng.deferred_mmq_captured(),
+                "metal_invalidate_graphs() must clear metal_moe_mmq_captured_ once all graphs are destroyed");
+        eng.end_read(/*allow_refill=*/false);
+        require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr && eng.deferred_mmq_ptrs_cleared(),
+                "end_read() after metal_invalidate_graphs() must reclaim unpinned MMQ scratch");
+
+        // Verify 6-slot Apple10 moe_mpp_a10 mode (has_mqx=false): ensure_metal_mqx_buffer() is a no-op and
+        // NEVER materializes unused MoE MMQ buffers while resident mqx_ stays untouched.
+        int dummy_resident_mqx = 42;
+        eng.set_mqx_resident_for_test(&dummy_resident_mqx);
+        eng.setup_deferred_mmq_fixture(64 * KiB, /*has_mqx=*/false);
+        require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr && eng.mqx_ptr() == &dummy_resident_mqx,
+                "6-slot A10 fixture keeps mqx_ resident and defers only 6 MoE buffers");
+        eng.call_ensure_mqx();
+        require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr,
+                "ensure_metal_mqx_buffer() must not materialize 6-slot MoE MMQ when has_mqx==false");
+        eng.set_mqx_resident_for_test(nullptr);
+    }
+
+    // 5. Policy matrix for STRATA_METAL_SKIP_UNUSED_MMQ & STRATA_METAL_SCRATCH_SHRINK (verified Apple9 tiers: M4 <= 24 GiB, M3 24 GiB).
+    {
+        namespace md = strata::poly::metal_detail;
+        auto save_env = [](const char* k) -> std::pair<bool, std::string> {
+            const char* v = std::getenv(k);
+            return {v != nullptr, v ? std::string(v) : std::string()};
+        };
+        const auto saved_mmq = save_env("STRATA_METAL_SKIP_UNUSED_MMQ");
+        const auto saved_scr = save_env("STRATA_METAL_SCRATCH_SHRINK");
+        struct EnvGuard {
+            std::pair<bool, std::string> mmq, scr;
+            ~EnvGuard() {
+                md::set_metal_autotune_override_for_test(-1);
+                md::set_hw_topo_override_for_test(nullptr);
+                if (mmq.first) setenv("STRATA_METAL_SKIP_UNUSED_MMQ", mmq.second.c_str(), 1);
+                else unsetenv("STRATA_METAL_SKIP_UNUSED_MMQ");
+                if (scr.first) setenv("STRATA_METAL_SCRATCH_SHRINK", scr.second.c_str(), 1);
+                else unsetenv("STRATA_METAL_SCRATCH_SHRINK");
+            }
+        } eg{saved_mmq, saved_scr};
+
+        auto make_topo = [&](bool a10, int gen, int cores, uint64_t ram_gib) {
+            md::MetalHwTopo t{};
+            t.is_apple10 = a10;
+            t.gpu_gen = gen;
+            t.gpu_cores = cores;
+            t.host_ram_bytes = ram_gib * GiB;
+            return t;
+        };
+        const md::MetalHwTopo m4_16 = make_topo(false, 16, 10, 16);
+        const md::MetalHwTopo m4_24 = make_topo(false, 16, 10, 24);
+        const md::MetalHwTopo m3_8c_24 = make_topo(false, 15, 8, 24);
+        const md::MetalHwTopo m3_10c_24 = make_topo(false, 15, 10, 24);
+        const md::MetalHwTopo m3_16 = make_topo(false, 15, 10, 16);
+        const md::MetalHwTopo m3_10c_18 = make_topo(false, 15, 10, 18);
+        const md::MetalHwTopo m3_pro_14c_18 = make_topo(false, 15, 14, 18);
+        const md::MetalHwTopo m3_14c_24 = make_topo(false, 15, 14, 24);
+        const md::MetalHwTopo m3_16c_24 = make_topo(false, 15, 16, 24);
+        const md::MetalHwTopo m3_18c_24 = make_topo(false, 15, 18, 24);
+        const md::MetalHwTopo m3_32 = make_topo(false, 15, 10, 32);
+        const md::MetalHwTopo m2_24 = make_topo(false, 14, 10, 24);
+        const md::MetalHwTopo m4_32 = make_topo(false, 16, 10, 32);
+        const md::MetalHwTopo m4_pro = make_topo(false, 16, 20, 24);
+        const md::MetalHwTopo a10_48 = make_topo(true, 17, 20, 48);
+        const md::MetalHwTopo a10_64 = make_topo(true, 17, 20, 64);
+
+        unsetenv("STRATA_METAL_SKIP_UNUSED_MMQ");
+        unsetenv("STRATA_METAL_SCRATCH_SHRINK");
+        md::set_metal_autotune_override_for_test(1);
+
+        md::set_hw_topo_override_for_test(&m4_16);
+        require(MetalEndReadTestEngine::test_skip_unused_mmq_enabled(), "M4-16G default SKIP_UNUSED_MMQ ON");
+        require(MetalEndReadTestEngine::test_scratch_shrink_enabled(), "M4-16G default SCRATCH_SHRINK ON");
+
+        md::set_hw_topo_override_for_test(&m4_24);
+        require(MetalEndReadTestEngine::test_skip_unused_mmq_enabled(), "M4-24G default SKIP_UNUSED_MMQ ON");
+        require(MetalEndReadTestEngine::test_scratch_shrink_enabled(), "M4-24G default SCRATCH_SHRINK ON");
+
+        // Verified Apple9 M3 24 GiB tier (8c/10c) defaults both ON, with clean AUTOTUNE=0 rollback.
+        for (const md::MetalHwTopo* m3_on : {&m3_8c_24, &m3_10c_24}) {
+            md::set_hw_topo_override_for_test(m3_on);
+            require(MetalEndReadTestEngine::test_skip_unused_mmq_enabled(), "M3-24G default SKIP_UNUSED_MMQ ON");
+            require(MetalEndReadTestEngine::test_scratch_shrink_enabled(), "M3-24G default SCRATCH_SHRINK ON");
+        }
+        md::set_hw_topo_override_for_test(&m3_10c_24);
+        md::set_metal_autotune_override_for_test(0);
+        require(!MetalEndReadTestEngine::test_skip_unused_mmq_enabled(), "M3-24G AUTOTUNE=0 disables SKIP_UNUSED_MMQ");
+        require(!MetalEndReadTestEngine::test_scratch_shrink_enabled(), "M3-24G AUTOTUNE=0 disables SCRATCH_SHRINK");
+        md::set_metal_autotune_override_for_test(1);
+
+        // STRATA_METAL_AUTOTUNE=0 rolls both back cleanly on M4-16G.
+        md::set_hw_topo_override_for_test(&m4_16);
+        md::set_metal_autotune_override_for_test(0);
+        require(!MetalEndReadTestEngine::test_skip_unused_mmq_enabled(), "AUTOTUNE=0 disables SKIP_UNUSED_MMQ");
+        require(!MetalEndReadTestEngine::test_scratch_shrink_enabled(), "AUTOTUNE=0 disables SCRATCH_SHRINK");
+        md::set_metal_autotune_override_for_test(1);
+
+        // Unmeasured Apple9 and unmeasured Apple10 (<64 GiB) MUST stay OFF (byte-identical baseline).
+        for (const md::MetalHwTopo* off_t : {&m3_16, &m3_10c_18, &m3_pro_14c_18, &m3_14c_24, &m3_16c_24,
+                                             &m3_18c_24, &m3_32, &m2_24, &m4_32, &m4_pro, &a10_48}) {
+            md::set_hw_topo_override_for_test(off_t);
+            require(!MetalEndReadTestEngine::test_skip_unused_mmq_enabled(),
+                    "unmeasured Apple9 / Apple10-<64G must default SKIP_UNUSED_MMQ OFF");
+            require(!MetalEndReadTestEngine::test_scratch_shrink_enabled(),
+                    "unmeasured Apple9 / Apple10-<64G must default SCRATCH_SHRINK OFF");
+        }
+
+        // Verified Apple10 >= 64 GiB defaults SKIP_UNUSED_MMQ ON (with AUTOTUNE=0 rollback), SCRATCH_SHRINK OFF.
+        md::set_hw_topo_override_for_test(&a10_64);
+        require(MetalEndReadTestEngine::test_skip_unused_mmq_enabled(), "A10-64G default SKIP_UNUSED_MMQ ON");
+        require(!MetalEndReadTestEngine::test_scratch_shrink_enabled(), "A10-64G default SCRATCH_SHRINK OFF");
+        md::set_metal_autotune_override_for_test(0);
+        require(!MetalEndReadTestEngine::test_skip_unused_mmq_enabled(), "A10-64G AUTOTUNE=0 disables SKIP_UNUSED_MMQ");
+        md::set_metal_autotune_override_for_test(1);
+
+        // Explicit =1 enables on unmeasured Apple10 / Apple10-64G; explicit =0 disables on M4-16G / M3-24G / Apple10-64G.
+        md::set_hw_topo_override_for_test(&a10_48);
+        setenv("STRATA_METAL_SKIP_UNUSED_MMQ", "1", 1);
+        require(MetalEndReadTestEngine::test_skip_unused_mmq_enabled(), "explicit =1 forces SKIP_UNUSED_MMQ on A10-48G");
+        md::set_hw_topo_override_for_test(&a10_64);
+        setenv("STRATA_METAL_SCRATCH_SHRINK", "1", 1);
+        require(MetalEndReadTestEngine::test_scratch_shrink_enabled(), "explicit =1 forces SCRATCH_SHRINK on A10-64G");
+        setenv("STRATA_METAL_SKIP_UNUSED_MMQ", "0", 1);
+        require(!MetalEndReadTestEngine::test_skip_unused_mmq_enabled(), "explicit =0 disables SKIP_UNUSED_MMQ on A10-64G");
+
+        md::set_hw_topo_override_for_test(&m4_16);
+        setenv("STRATA_METAL_SKIP_UNUSED_MMQ", "0", 1);
+        setenv("STRATA_METAL_SCRATCH_SHRINK", "0", 1);
+        require(!MetalEndReadTestEngine::test_skip_unused_mmq_enabled(), "explicit =0 rolls back SKIP_UNUSED_MMQ on M4");
+        require(!MetalEndReadTestEngine::test_scratch_shrink_enabled(), "explicit =0 rolls back SCRATCH_SHRINK on M4");
+
+        md::set_hw_topo_override_for_test(&m3_10c_24);
+        require(!MetalEndReadTestEngine::test_skip_unused_mmq_enabled(), "explicit =0 rolls back SKIP_UNUSED_MMQ on M3-24G");
+        require(!MetalEndReadTestEngine::test_scratch_shrink_enabled(), "explicit =0 rolls back SCRATCH_SHRINK on M3-24G");
+    }
+
+    // 6. Metal scratch_ 512 -> 31 shrink at end_read(), safe Turn-2 regrow at take_prompt(),
+    //    17..31 non-regrow, proactive cache shrink above cap, and OOM rollback.
+    {
+        MetalEndReadTestEngine eng;
+        eng.setup_scratch_shrink_fixture(/*prompt_rows=*/512, 16 * GiB);
+        const size_t batch_b = eng.scratch_batch_bytes();
+        const size_t few_b = eng.scratch_few_bytes();
+        require(batch_b > few_b, "512-row batch scratch must exceed 31-row few scratch");
+        float* const orig_scratch = eng.scratch_ptr();
+        const float* const orig_logits_host = eng.logits_host_ptr();
+        require(orig_scratch != nullptr && !eng.scratch_is_few() && eng.cur_buf_rows() == 512,
+                "initial scratch_ starts at 512 rows");
+        require(eng.wf_ptr() != nullptr && eng.test_awork != nullptr && eng.test_q8w != nullptr,
+                "initial 512-row scratch populates wf_, awork_, q8w_");
+        require(eng.test_score_floats == MetalEndReadTestEngine::kTestBatchScoreFloats,
+                "initial score_floats_ matches batch layout");
+        require(orig_logits_host == static_cast<const float*>(strata::gpu::host_view(eng.logits_ptr())),
+                "initial logits_host_ matches host_view(logits_)");
+
+        // (a) end_read() shrinks 512 -> 31, frees exact (batch_b - few_b), updates logits_host_, nulls batch ptrs.
+        const uint64_t dev_before = eng.tracked_dev_bytes();
+        eng.end_read(/*allow_refill=*/false);
+        const uint64_t dev_after = eng.tracked_dev_bytes();
+        float* const few_scratch = eng.scratch_ptr();
+        require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1,
+                "end_read() shrinks scratch_ to kStageRows - 1 (31)");
+        require(few_scratch != nullptr && eng.is_dev_tracked(few_scratch),
+                "shrunk 31-row scratch_ must be allocated and tracked");
+        require(orig_scratch == few_scratch || !eng.is_dev_tracked(orig_scratch),
+                "old 512-row scratch_ must be untracked after dfree_tracked");
+        require(dev_before - dev_after == (uint64_t) (batch_b - few_b),
+                "end_read() scratch shrink must free exact (batch_bytes - few_bytes)");
+        require(eng.test_score_floats == MetalEndReadTestEngine::kTestFewScoreFloats,
+                "shrink updates score_floats_ to few layout");
+        require(eng.wf_ptr() == nullptr && eng.test_awork == nullptr && eng.test_q8w == nullptr &&
+                    eng.test_work_halves == 0,
+                "shrink must clear dangling batch-only pointers (wf_, awork_, q8w_, work_halves_)");
+        require(eng.logits_host_ptr() == static_cast<const float*>(strata::gpu::host_view(eng.logits_ptr())),
+                "shrink must refresh logits_host_ to new buffer's host_view(logits_)");
+
+        // (b) take_prompt(need_rows) for need_rows in 17..31 must NOT regrow scratch_!
+        for (int nr : {17, 24, 31}) {
+            eng.call_take_prompt(nr);
+            require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1 &&
+                        eng.scratch_ptr() == few_scratch,
+                    "take_prompt(17..31) must keep 31-row scratch_ without regrowing");
+        }
+
+        // (c) Turn-2 take_prompt(512) triggers proactive cache shrink when used + batch_b > eff_small_cap,
+        //     regrows 31 -> 512, and restores wf_/awork_/q8w_/score_floats_/logits_host_.
+        eng.setup_reclaim_and_reseed_layers(/*with_draft=*/false);
+        eng.populate_slab(0, {0, 1});
+        eng.populate_slab(0, {2, 3});
+        const size_t slabs_before = eng.slab_count();
+        const size_t cache_before = eng.cache_bytes();
+        const size_t cap = eng.small_ram_cap();
+        require(cap != SIZE_MAX && slabs_before == 2, "16 GiB cap and 2 slabs ready for Turn-2 regrow");
+        eng.use_real_alloc_delta = false;
+        // Position non-cache usage so cur + batch_b exceeds cap by ~1 slab.
+        eng.mock_non_cache_metal = cap - cache_before - (batch_b > 64 * KiB ? batch_b - 64 * KiB : 0);
+        eng.set_prompt_shrink(/*active=*/false, 0);
+
+        eng.call_take_prompt(512);
+        require(!eng.scratch_is_few() && eng.cur_buf_rows() == 512 && eng.scratch_ptr() != nullptr,
+                "Turn-2 take_prompt(512) must regrow scratch_ back to 512 rows");
+        require(eng.is_dev_tracked(eng.scratch_ptr()), "regrown 512-row scratch_ must be tracked");
+        require(eng.wf_ptr() != nullptr && eng.test_awork != nullptr && eng.test_q8w != nullptr &&
+                    eng.test_work_halves == 2048,
+                "regrow must restore wf_, awork_, q8w_, work_halves_");
+        require(eng.test_score_floats == MetalEndReadTestEngine::kTestBatchScoreFloats,
+                "regrow must restore batch score_floats_");
+        require(eng.logits_host_ptr() == static_cast<const float*>(strata::gpu::host_view(eng.logits_ptr())),
+                "regrow must refresh logits_host_ to regrown buffer's host_view(logits_)");
+        require(eng.slab_count() < slabs_before && eng.cache_bytes() < cache_before,
+                "Turn-2 regrow above small_cap must proactively shrink expert cache slabs");
+        require(eng.prompt_active_flag() && eng.prompt_shrunk_bytes_val() == (cache_before - eng.cache_bytes()),
+                "Turn-2 regrow cache shrink must set metal_prompt_active_ and record exact shrunk bytes once");
+
+        // (d) OOM rollback on failed Turn-2 batch regrow restores valid 31-row scratch_ and propagates exception.
+        eng.end_read(/*allow_refill=*/false);
+        require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1,
+                "re-shrunk to 31 rows before OOM rollback check");
+        eng.mock_non_cache_metal = 0;  // keep slabs untouched during OOM check
+        eng.fail_next_batch_scratch_alloc = true;
+        bool threw_oom = false;
+        try {
+            eng.call_take_prompt(512);
+        } catch (const std::runtime_error&) {
+            threw_oom = true;
+        }
+        require(threw_oom, "injected batch scratch OOM must propagate out of take_prompt()");
+        require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1,
+                "OOM rollback must restore metal_scratch_is_few_==true and buf_rows_==31");
+        require(eng.scratch_ptr() != nullptr && eng.is_dev_tracked(eng.scratch_ptr()),
+                "OOM rollback must leave a valid tracked 31-row scratch_");
+        require(eng.wf_ptr() == nullptr && eng.test_awork == nullptr && eng.test_q8w == nullptr,
+                "OOM rollback must keep batch-only pointers cleared");
+        require(eng.logits_host_ptr() == static_cast<const float*>(strata::gpu::host_view(eng.logits_ptr())),
+                "OOM rollback must refresh logits_host_ to restored 31-row buffer");
+
+        // Verify engine recovers cleanly on a subsequent retry once memory is available.
+        eng.call_take_prompt(512);
+        require(!eng.scratch_is_few() && eng.cur_buf_rows() == 512 && eng.scratch_ptr() != nullptr,
+                "subsequent take_prompt(512) after OOM rollback must regrow cleanly");
+
+        // (e) Turn-2 short prompt take_prompt(20) (17..31): must proactively shrink expert cache headroom
+        //     and materialize deferred MMQ WITHOUT regrowing scratch_ from 31 to 512.
+        eng.end_read(/*allow_refill=*/false);
+        float* const few_short = eng.scratch_ptr();
+        require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1,
+                "31-row scratch ready before 17..31 short-prompt MMQ headroom check");
+        eng.setup_reclaim_and_reseed_layers(/*with_draft=*/false);
+        eng.populate_slab(0, {0, 1});
+        eng.populate_slab(0, {2, 3});
+        const size_t mmq_short_b = 128 * KiB;
+        eng.setup_deferred_mmq_fixture(mmq_short_b, /*has_mqx=*/true);
+        const size_t short_slabs_before = eng.slab_count();
+        const size_t short_cache_before = eng.cache_bytes();
+        eng.use_real_alloc_delta = false;
+        eng.mock_non_cache_metal = cap - short_cache_before - 64 * KiB;  // cur + 128 KiB exceeds cap by 64 KiB
+        eng.set_prompt_shrink(/*active=*/false, 0);
+        eng.call_take_prompt(20);
+        require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1 &&
+                    eng.scratch_ptr() == few_short,
+                "take_prompt(20) must keep 31-row scratch_ without regrowing");
+        require(!eng.deferred_mmq_flag() && eng.deferred_mmq_base() != nullptr && eng.deferred_mmq_ptrs_populated(),
+                "take_prompt(20) must materialize deferred MMQ before Layer 0 moe_rows()");
+        require(eng.slab_count() < short_slabs_before && eng.cache_bytes() < short_cache_before,
+                "take_prompt(20) above cap must proactively shrink expert cache headroom for deferred MMQ");
+        eng.end_read(/*allow_refill=*/false);
+        require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr,
+                "end_read() releases short-prompt deferred MMQ cleanly");
+
+        // (f) Rollback when headroom shrink throws inside regrow_metal_scratch_to_batch():
+        //     call #1 of on_drop_recordings() is regrow's pre-free metal_invalidate_graphs();
+        //     call #2 is inside metal_proactive_prompt_headroom() -> metal_shrink_cache() -> metal_invalidate_graphs().
+        eng.setup_reclaim_and_reseed_layers(/*with_draft=*/false);
+        eng.populate_slab(0, {0, 1});
+        eng.populate_slab(0, {2, 3});
+        eng.setup_deferred_mmq_fixture(0, /*has_mqx=*/false);
+        eng.use_real_alloc_delta = false;
+        eng.mock_non_cache_metal = cap - eng.cache_bytes() - (batch_b > 64 * KiB ? batch_b - 64 * KiB : 0);
+        eng.drop_recordings_calls = 0;
+        eng.fail_drop_recordings_on_call = 2;
+        bool threw_shrink = false;
+        try {
+            eng.call_take_prompt(512);
+        } catch (const std::runtime_error&) {
+            threw_shrink = true;
+        }
+        require(threw_shrink, "throw inside metal_proactive_prompt_headroom() must propagate");
+        require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1,
+                "headroom-shrink failure must roll back to valid 31-row scratch_");
+        require(eng.scratch_ptr() != nullptr && eng.is_dev_tracked(eng.scratch_ptr()),
+                "headroom-shrink rollback must leave a valid tracked 31-row scratch_");
+        require(eng.logits_host_ptr() == static_cast<const float*>(strata::gpu::host_view(eng.logits_ptr())),
+                "headroom-shrink rollback must refresh logits_host_");
+
+        // (g) Explicit STRATA_METAL_SCRATCH_SHRINK=1 on > 24 GiB && all_cached() shrinks via !want_free_prompt fallback.
+        eng.mock_non_cache_metal = 0;
+        eng.call_take_prompt(512);
+        require(!eng.scratch_is_few() && eng.cur_buf_rows() == 512, "512-row scratch active before >24 GiB fallback check");
+        eng.mock_total_ram = 64 * GiB;
+        eng.populate_slab(0, {4, 5});  // all 6 experts resident -> all_cached() == true, small_ram_cap() == SIZE_MAX
+        require(eng.small_ram_cap() == SIZE_MAX, "64 GiB must have SIZE_MAX small_ram_cap()");
+        eng.end_read(/*allow_refill=*/false);
+        require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1,
+                "explicit opt-in scratch shrink must also shrink on >24 GiB && all_cached() via fallback branch");
+
+        // (h) Double-OOM during regrow zeroes ALL derived scratch pointers (no dangling r_/logits_/score_/awork_).
+        eng.fail_all_scratch_alloc = true;
+        bool threw_double_oom = false;
+        try {
+            eng.call_take_prompt(512);
+        } catch (const std::runtime_error&) {
+            threw_double_oom = true;
+        }
+        eng.fail_all_scratch_alloc = false;
+        require(threw_double_oom, "double-OOM must propagate");
+        require(eng.scratch_ptr() == nullptr && eng.r_ptr() == nullptr && eng.wf_ptr() == nullptr &&
+                    eng.logits_ptr() == nullptr && eng.test_score == nullptr && eng.test_awork == nullptr &&
+                    eng.test_q8w == nullptr && eng.logits_host_ptr() == eng.h_logits_ptr(),
+                "double-OOM must zero all derived scratch pointers and fall logits_host_ back to h_logits_");
+    }
+
+    // 7. Short-turn Metal read() optimization:
+    //    (a) env parsers for STRATA_METAL_SHORT_READ_NO_STAGE_MAX & STRATA_METAL_SCRATCH_SIZED_REGROW,
+    //    (b) Bugfix #1: all=29, n_marks=1, !prompt_lends_ does NOT regrow scratch_,
+    //    (c) Part 2: STRATA_METAL_SHORT_READ_NO_STAGE_MAX=64 overrides layer-major path even when read_rows_ > rows_,
+    //        all >= stage_ahead, and !bells(), skipping regrow/MMQ/stage & preserving marks for all=29 & 64,
+    //        while all=65 uses normal path,
+    //    (d) Part 3: STRATA_METAL_SCRATCH_SIZED_REGROW=1 bucketed regrow (106->128, 200->256, 0->rows_),
+    //        read_rows_ > rows_ eval & layer-major paths at buf_rows_==128 < rows_, end_read() shrink back to 31,
+    //        initial & upgrade-phase regrow OOM rollback, shrink rollback to prev_bytes (128-row), and double-OOM recovery.
+    {
+        // (a) Env parser validation (including tri-state -1 unset vs 0 explicit-off)
+        require(Engine::parse_metal_short_read_no_stage_max_env(nullptr) == -1,
+                "unset STRATA_METAL_SHORT_READ_NO_STAGE_MAX returns -1 (auto/off)");
+        require(Engine::parse_metal_short_read_no_stage_max_env("") == -1,
+                "empty STRATA_METAL_SHORT_READ_NO_STAGE_MAX returns -1 (auto/off)");
+        require(Engine::parse_metal_short_read_no_stage_max_env("0") == 0, "0 -> 0");
+        require(Engine::parse_metal_short_read_no_stage_max_env("31") == 31, "31 -> 31");
+        require(Engine::parse_metal_short_read_no_stage_max_env("64") == 64, "64 -> 64");
+        require(Engine::parse_metal_short_read_no_stage_max_env("256") == 256, "256 -> 256");
+        for (const char* bad : {"-1", "257", "abc", " 64", "64x"}) {
+            bool threw = false;
+            try {
+                (void) Engine::parse_metal_short_read_no_stage_max_env(bad);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            require(threw, "invalid STRATA_METAL_SHORT_READ_NO_STAGE_MAX must throw std::runtime_error");
+        }
+        {
+            MetalEndReadTestEngine env_eng;
+            env_eng.set_short_read_no_stage_max(-1);
+            require(env_eng.test_short_read_no_stage_max() == 0, "unset (-1) resolves to 0 (default OFF)");
+            env_eng.set_short_read_no_stage_max(0);
+            require(env_eng.test_short_read_no_stage_max() == 0, "explicit 0 resolves to 0");
+            env_eng.set_short_read_no_stage_max(31);
+            require(env_eng.test_short_read_no_stage_max() == 31, "explicit 31 resolves to 31");
+        }
+
+        require(Engine::parse_metal_scratch_sized_regrow_env(nullptr) == -1,
+                "unset STRATA_METAL_SCRATCH_SIZED_REGROW returns -1 (auto/off)");
+        require(Engine::parse_metal_scratch_sized_regrow_env("") == -1,
+                "empty STRATA_METAL_SCRATCH_SIZED_REGROW returns -1 (auto/off)");
+        require(Engine::parse_metal_scratch_sized_regrow_env("0") == 0, "0 -> 0");
+        require(Engine::parse_metal_scratch_sized_regrow_env("false") == 0, "false -> 0");
+        require(Engine::parse_metal_scratch_sized_regrow_env("off") == 0, "off -> 0");
+        require(Engine::parse_metal_scratch_sized_regrow_env("1") == 1, "1 -> 1");
+        require(Engine::parse_metal_scratch_sized_regrow_env("true") == 1, "true -> 1");
+        require(Engine::parse_metal_scratch_sized_regrow_env("on") == 1, "on -> 1");
+        for (const char* bad : {"2", "-1", "auto", "yes"}) {
+            bool threw = false;
+            try {
+                (void) Engine::parse_metal_scratch_sized_regrow_env(bad);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            require(threw, "invalid STRATA_METAL_SCRATCH_SIZED_REGROW must throw std::runtime_error");
+        }
+
+        // (b) Bugfix #1: all=29, n_marks=1, !prompt_lends_ with NO_STAGE_MAX=0 must NOT regrow scratch_.
+        {
+            MetalEndReadTestEngine eng;
+            eng.setup_short_read_fixture(/*prompt_rows=*/512, 16 * GiB);
+            eng.set_short_read_no_stage_max(0);
+            eng.set_scratch_sized_regrow_env(0);
+            eng.end_read(/*allow_refill=*/false);
+            float* const few_ptr = eng.scratch_ptr();
+            require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1,
+                    "7b: shrunk to 31 rows before all=29 marked read");
+
+            std::vector<int32_t> toks(29, 1);
+            std::vector<uint8_t> mark_buf(eng.raw_state_bytes(), 0);
+            Engine::Mark mark{5, mark_buf.data()};
+            eng.eval_done_calls.clear();
+            eng.saved_mark_positions.clear();
+
+            require(eng.read(toks.data(), 29, &mark, 1), "7b: read(29, mark=5) succeeds");
+            require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1 &&
+                        eng.scratch_ptr() == few_ptr,
+                    "7b: Bugfix #1 — all=29, n_marks=1, !prompt_lends_ must NOT regrow scratch_");
+            require(!eng.deferred_mmq_flag() && eng.deferred_mmq_base() != nullptr,
+                    "7b: with NO_STAGE_MAX=0, all=29 still materializes deferred MMQ");
+            require(eng.eval_done_calls.size() == 2 &&
+                        eng.eval_done_calls[0].second == 5 && eng.eval_done_calls[1].second == 24,
+                    "7b: marked read splits into {5, 24} calls");
+            require(eng.saved_mark_positions.size() == 1 && eng.saved_mark_positions[0] == 5,
+                    "7b: mark checkpoint saved at exact position 5");
+            eng.end_read(/*allow_refill=*/false);
+        }
+
+        // (c) Part 2: STRATA_METAL_SHORT_READ_NO_STAGE_MAX=64
+        //     Use read_rows_ (1024) > rows_ (512), stage_ahead = 16 (so all >= stage_ahead), and bells() == false
+        //     to prove short_no_stage_read overrides the layer-major path and does NOT require bells().
+        {
+            MetalEndReadTestEngine eng;
+            eng.setup_short_read_fixture(/*prompt_rows=*/512, 16 * GiB, /*max_read_rows=*/1024);
+            eng.set_short_read_no_stage_max(64);
+            eng.set_scratch_sized_regrow_env(0);
+            eng.set_stage_ahead(16);
+            eng.mock_bells = false;
+            eng.end_read(/*allow_refill=*/false);
+            float* const few_ptr = eng.scratch_ptr();
+            require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1 &&
+                        eng.deferred_mmq_flag() && eng.stage_ptr() == nullptr,
+                    "7c: starting with few scratch, deferred MMQ, and null stage_");
+
+            // all=29 with mark at 5 -> overrides layer-major path into eval() chunks {5, 16, 8}, no regrow/MMQ/stage
+            {
+                std::vector<int32_t> toks(29, 2);
+                std::vector<uint8_t> mark_buf(eng.raw_state_bytes(), 0);
+                Engine::Mark mark{5, mark_buf.data()};
+                eng.eval_done_calls.clear();
+                eng.saved_mark_positions.clear();
+                require(eng.read(toks.data(), 29, &mark, 1), "7c: read(29, mark=5) succeeds");
+                require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1 &&
+                            eng.scratch_ptr() == few_ptr,
+                        "7c: all=29 skips scratch regrow");
+                require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr && eng.stage_ptr() == nullptr,
+                        "7c: all=29 skips deferred MMQ materialization and stage_ alloc");
+                require(eng.eval_done_calls.size() == 3 &&
+                            eng.eval_done_calls[0].second == 5 &&
+                            eng.eval_done_calls[1].second == 16 &&
+                            eng.eval_done_calls[2].second == 8,
+                        "7c: all=29 overrides layer-major into <=16 non-staged eval() calls {5, 16, 8}");
+                require(eng.saved_mark_positions.size() == 1 && eng.saved_mark_positions[0] == 5,
+                        "7c: all=29 preserves mark at pos 5");
+                eng.end_read(/*allow_refill=*/false);
+            }
+
+            // all=64 with mark at 5 -> overrides layer-major path into eval() chunks {5, 16, 16, 16, 11}, no regrow/MMQ/stage
+            {
+                const int64_t pos0 = eng.pos();
+                std::vector<int32_t> toks(64, 3);
+                std::vector<uint8_t> mark_buf(eng.raw_state_bytes(), 0);
+                Engine::Mark mark{5, mark_buf.data()};
+                eng.eval_done_calls.clear();
+                eng.saved_mark_positions.clear();
+                require(eng.read(toks.data(), 64, &mark, 1), "7c: read(64, mark=5) succeeds");
+                require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1 &&
+                            eng.scratch_ptr() == few_ptr,
+                        "7c: all=64 skips scratch regrow");
+                require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr && eng.stage_ptr() == nullptr,
+                        "7c: all=64 skips deferred MMQ materialization and stage_ alloc");
+                require(eng.eval_done_calls.size() == 5 &&
+                            eng.eval_done_calls[0].second == 5 &&
+                            eng.eval_done_calls[1].second == 16 &&
+                            eng.eval_done_calls[2].second == 16 &&
+                            eng.eval_done_calls[3].second == 16 &&
+                            eng.eval_done_calls[4].second == 11,
+                        "7c: all=64 overrides layer-major into <=16 non-staged eval() calls {5, 16, 16, 16, 11}");
+                require(eng.saved_mark_positions.size() == 1 && eng.saved_mark_positions[0] == pos0 + 5,
+                        "7c: all=64 preserves mark at pos0 + 5");
+                eng.end_read(/*allow_refill=*/false);
+            }
+
+            // all=65 (>64) with mark at 5 -> normal path: regrows scratch_, materializes MMQ, chunks {5, 60}
+            {
+                eng.set_stage_ahead(1024);
+                const int64_t pos0 = eng.pos();
+                std::vector<int32_t> toks(65, 4);
+                std::vector<uint8_t> mark_buf(eng.raw_state_bytes(), 0);
+                Engine::Mark mark{5, mark_buf.data()};
+                eng.eval_done_calls.clear();
+                eng.saved_mark_positions.clear();
+                require(eng.read(toks.data(), 65, &mark, 1), "7c: read(65, mark=5) succeeds");
+                require(!eng.scratch_is_few() && eng.cur_buf_rows() == 512,
+                        "7c: all=65 exceeds NO_STAGE_MAX=64 and regrows scratch_ via normal path");
+                require(!eng.deferred_mmq_flag() && eng.deferred_mmq_base() != nullptr,
+                        "7c: all=65 materializes deferred MMQ via normal path");
+                require(eng.eval_done_calls.size() == 2 &&
+                            eng.eval_done_calls[0].second == 5 &&
+                            eng.eval_done_calls[1].second == 60,
+                        "7c: all=65 uses normal call sizing {5, 60} instead of <=16 non-staged chunks");
+                require(eng.saved_mark_positions.size() == 1 && eng.saved_mark_positions[0] == pos0 + 5,
+                        "7c: all=65 preserves mark at pos0 + 5");
+                eng.end_read(/*allow_refill=*/false);
+            }
+        }
+
+        // (d) Part 3: STRATA_METAL_SCRATCH_SIZED_REGROW=1 (with read_rows_ = 1024 > rows_ = 512)
+        {
+            MetalEndReadTestEngine eng;
+            eng.setup_short_read_fixture(/*prompt_rows=*/512, 16 * GiB, /*max_read_rows=*/1024);
+            eng.set_short_read_no_stage_max(0);
+
+            // Bucket helper matrix (rows_=1024 temporarily, then restored to 512)
+            eng.set_rows_for_target_test(1024);
+            eng.set_scratch_sized_regrow_env(0);
+            require(eng.test_scratch_target_rows(106) == 1024, "sized_regrow=0 always returns rows_");
+            eng.set_scratch_sized_regrow_env(1);
+            require(eng.test_scratch_target_rows(0) == 1024, "need_rows=0 returns rows_");
+            require(eng.test_scratch_target_rows(32) == 128, "32 -> 128");
+            require(eng.test_scratch_target_rows(106) == 128, "106 -> 128");
+            require(eng.test_scratch_target_rows(128) == 128, "128 -> 128");
+            require(eng.test_scratch_target_rows(129) == 256, "129 -> 256");
+            require(eng.test_scratch_target_rows(200) == 256, "200 -> 256");
+            require(eng.test_scratch_target_rows(256) == 256, "256 -> 256");
+            require(eng.test_scratch_target_rows(257) == 512, "257 -> 512");
+            require(eng.test_scratch_target_rows(512) == 512, "512 -> 512");
+            require(eng.test_scratch_target_rows(513) == 1024, "513 -> 1024");
+            require(eng.test_scratch_target_rows(1024) == 1024, "1024 -> 1024");
+            eng.set_rows_for_target_test(512);
+
+            const size_t batch_b = eng.scratch_batch_bytes();
+            const size_t few_b = eng.scratch_few_bytes();
+            eng.end_read(/*allow_refill=*/false);
+            require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1 &&
+                        eng.scratch_cur_bytes() == few_b,
+                    "7d: shrunk to 31-row few scratch");
+
+            // take_prompt(106) -> buf_rows_ == 128, smaller alloc than 512-row batch
+            const uint64_t dev_at_few = eng.tracked_dev_bytes();
+            eng.call_take_prompt(106);
+            const size_t b128 = eng.scratch_cur_bytes();
+            float* const p128 = eng.scratch_ptr();
+            require(!eng.scratch_is_few() && eng.cur_buf_rows() == 128 && p128 != nullptr,
+                    "7d: take_prompt(106) regrows to buf_rows_==128");
+            require(b128 > few_b && b128 < batch_b,
+                    "7d: 128-row scratch is strictly between few and full 512-row batch");
+            require(eng.wf_ptr() != nullptr && eng.test_awork != nullptr && eng.test_q8w != nullptr,
+                    "7d: 128-row scratch populates batch-only pointers");
+            require(eng.logits_host_ptr() == static_cast<const float*>(strata::gpu::host_view(eng.logits_ptr())),
+                    "7d: 128-row scratch refreshes logits_host_");
+
+            // Subsequent take_prompt(100) <= 128 keeps existing 128-row scratch without reallocating
+            eng.call_take_prompt(100);
+            require(eng.cur_buf_rows() == 128 && eng.scratch_ptr() == p128,
+                    "7d: take_prompt(100) reuses 128-row scratch without regrow");
+
+            // Subsequent take_prompt(200) upgrades 128 -> 256
+            eng.call_take_prompt(200);
+            const size_t b256 = eng.scratch_cur_bytes();
+            require(!eng.scratch_is_few() && eng.cur_buf_rows() == 256 && eng.scratch_ptr() != nullptr,
+                    "7d: subsequent take_prompt(200) upgrades buf_rows_ 128 -> 256");
+            require(b256 > b128 && b256 < batch_b,
+                    "7d: 256-row scratch is strictly between 128-row and 512-row batch");
+            require(eng.logits_host_ptr() == static_cast<const float*>(strata::gpu::host_view(eng.logits_ptr())),
+                    "7d: 256-row upgrade refreshes logits_host_");
+
+            // Subsequent take_prompt(0) upgrades 256 -> rows_ (512)
+            eng.call_take_prompt(0);
+            require(!eng.scratch_is_few() && eng.cur_buf_rows() == 512 &&
+                        eng.scratch_cur_bytes() == batch_b,
+                    "7d: take_prompt(0) upgrades 256 -> rows_ (512)");
+
+            // end_read() shrinks back to 31 (few) and releases deferred MMQ
+            eng.end_read(/*allow_refill=*/false);
+            require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1 &&
+                        eng.scratch_cur_bytes() == few_b && eng.tracked_dev_bytes() == dev_at_few,
+                    "7d: end_read() shrinks back to 31 rows with exact tracked dev_alloc_bytes_");
+
+            // Engine::read(106, mark=5) with SIZED_REGROW=1 and read_rows_ > rows_ (eval path + layer-major path)
+            {
+                eng.set_stage_ahead(1024);
+                std::vector<int32_t> toks(106, 5);
+                std::vector<uint8_t> mark_buf(eng.raw_state_bytes(), 0);
+                Engine::Mark mark{5, mark_buf.data()};
+                eng.eval_done_calls.clear();
+                require(eng.read(toks.data(), 106, &mark, 1), "7d: read(106, mark=5) eval path succeeds with sized regrow");
+                require(!eng.scratch_is_few() && eng.cur_buf_rows() == 128 && eng.scratch_cur_bytes() == b128,
+                        "7d: read(106, mark=5) regrows to 128 rows (not 512)");
+                require(eng.eval_done_calls.size() == 2 &&
+                            eng.eval_done_calls[0].second == 5 &&
+                            eng.eval_done_calls[1].second == 101,
+                        "7d: read(106, mark=5) runs {5, 101} within 128-row cap");
+                eng.end_read(/*allow_refill=*/false);
+                require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1 &&
+                            eng.scratch_cur_bytes() == few_b && eng.tracked_dev_bytes() == dev_at_few,
+                        "7d: end_read() after 128-row read shrinks 128 -> 31 cleanly");
+
+                // Layer-major path with read_rows_ > rows_ AND buf_rows_ == 128 < rows_ (n_packs == 2 ping-pong r_)
+                eng.set_stage_ahead(16);
+                const int64_t pos0 = eng.pos();
+                eng.eval_done_calls.clear();
+                eng.saved_mark_positions.clear();
+                require(eng.read(toks.data(), 106, &mark, 1),
+                        "7d: layer-major read(106, mark=5) succeeds with read_rows_ > rows_ and buf_rows_==128");
+                require(eng.eval_done_calls.empty(), "7d: stage_ahead=16 genuinely took layer-major path");
+                require(!eng.scratch_is_few() && eng.cur_buf_rows() == 128 && eng.scratch_cur_bytes() == b128,
+                        "7d: layer-major read(106) keeps 128-row sized scratch");
+                require(eng.pos() == pos0 + 106, "7d: layer-major read(106) advances pos_ by 106");
+                require(eng.saved_mark_positions.size() == 1 && eng.saved_mark_positions[0] == pos0 + 5,
+                        "7d: layer-major read(106) saves mark at pos0 + 5");
+                eng.set_stage_ahead(1024);
+                eng.end_read(/*allow_refill=*/false);
+            }
+
+            // OOM rollback during initial sized regrow (31 -> 128) restores valid 31-row few scratch
+            eng.fail_next_non_few_scratch_alloc = true;
+            bool threw_sized_oom = false;
+            try {
+                eng.call_take_prompt(106);
+            } catch (const std::runtime_error&) {
+                threw_sized_oom = true;
+            }
+            require(threw_sized_oom, "7d: injected OOM during 128-row sized regrow must propagate");
+            require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1 &&
+                        eng.scratch_cur_bytes() == few_b,
+                    "7d: sized-regrow OOM rollback restores metal_scratch_is_few_==true, buf_rows_==31, few_b");
+            require(eng.scratch_ptr() != nullptr && eng.is_dev_tracked(eng.scratch_ptr()) &&
+                        eng.wf_ptr() == nullptr && eng.test_awork == nullptr && eng.test_q8w == nullptr,
+                    "7d: sized-regrow OOM rollback leaves valid tracked few scratch and cleared batch pointers");
+            require(eng.logits_host_ptr() == static_cast<const float*>(strata::gpu::host_view(eng.logits_ptr())),
+                    "7d: sized-regrow OOM rollback refreshes logits_host_");
+
+            // Upgrade-phase OOM (128 -> 256 fails on take_prompt(200)) rolls back cleanly to valid 31-row few scratch
+            eng.call_take_prompt(106);
+            require(!eng.scratch_is_few() && eng.cur_buf_rows() == 128 && eng.scratch_cur_bytes() == b128,
+                    "7d: 128-row scratch active before upgrade-phase OOM check");
+            eng.fail_next_non_few_scratch_alloc = true;
+            bool threw_upgrade_oom = false;
+            try {
+                eng.call_take_prompt(200);
+            } catch (const std::runtime_error&) {
+                threw_upgrade_oom = true;
+            }
+            require(threw_upgrade_oom, "7d: injected OOM during 128->256 upgrade must propagate");
+            require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1 &&
+                        eng.scratch_cur_bytes() == few_b && eng.scratch_ptr() != nullptr &&
+                        eng.is_dev_tracked(eng.scratch_ptr()) && eng.wf_ptr() == nullptr &&
+                        eng.logits_host_ptr() == static_cast<const float*>(strata::gpu::host_view(eng.logits_ptr())),
+                    "7d: upgrade-phase OOM rollback restores valid tracked 31-row few scratch");
+
+            // shrink_metal_scratch_to_few() single-OOM from buf_rows_==128 rolls back to prev_bytes (128-row, not 512-row)
+            eng.call_take_prompt(106);
+            require(!eng.scratch_is_few() && eng.cur_buf_rows() == 128 && eng.scratch_cur_bytes() == b128,
+                    "7d: 128-row scratch active before shrink rollback check");
+            eng.fail_next_few_scratch_alloc = true;
+            bool threw_shrink_oom = false;
+            try {
+                eng.end_read(/*allow_refill=*/false);
+            } catch (const std::runtime_error&) {
+                threw_shrink_oom = true;
+            }
+            require(threw_shrink_oom, "7d: injected OOM during 128->31 shrink must propagate");
+            require(!eng.scratch_is_few() && eng.cur_buf_rows() == 128 && eng.scratch_cur_bytes() == b128 &&
+                        eng.scratch_ptr() != nullptr && eng.is_dev_tracked(eng.scratch_ptr()) &&
+                        eng.wf_ptr() != nullptr &&
+                        eng.logits_host_ptr() == static_cast<const float*>(strata::gpu::host_view(eng.logits_ptr())),
+                    "7d: shrink OOM from 128-row must roll back to 128-row prev_bytes (not 512-row)");
+
+            // shrink_metal_scratch_to_few() double-OOM zeroes pointers & sets is_few=true/buf_rows=31/cur=0,
+            // and subsequent take_prompt() recovers cleanly via scratch_ == nullptr check.
+            eng.fail_all_scratch_alloc = true;
+            bool threw_shrink_double_oom = false;
+            try {
+                eng.end_read(/*allow_refill=*/false);
+            } catch (const std::runtime_error&) {
+                threw_shrink_double_oom = true;
+            }
+            eng.fail_all_scratch_alloc = false;
+            require(threw_shrink_double_oom, "7d: double-OOM during shrink must propagate");
+            require(eng.scratch_ptr() == nullptr && eng.scratch_is_few() &&
+                        eng.cur_buf_rows() == strata::poly::kStageRows - 1 && eng.scratch_cur_bytes() == 0 &&
+                        eng.wf_ptr() == nullptr && eng.logits_host_ptr() == eng.h_logits_ptr(),
+                    "7d: shrink double-OOM must zero pointers and reset buf_rows_=31, is_few_=true, cur_floats_=0");
+            eng.call_take_prompt(106);
+            require(!eng.scratch_is_few() && eng.cur_buf_rows() == 128 && eng.scratch_cur_bytes() == b128 &&
+                        eng.scratch_ptr() != nullptr && eng.is_dev_tracked(eng.scratch_ptr()) &&
+                        eng.logits_host_ptr() == static_cast<const float*>(strata::gpu::host_view(eng.logits_ptr())),
+                    "7d: take_prompt(106) after shrink double-OOM recovers cleanly to 128-row scratch");
+            eng.end_read(/*allow_refill=*/false);
+            require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1 &&
+                        eng.scratch_cur_bytes() == few_b,
+                    "7d: final end_read() shrinks back to 31-row few scratch");
+        }
+    }
+
+    std::printf("  [PASS] test_metal_temp_stage_reclaim_and_reseed\n");
+}
+#endif
 
 }  // namespace
 
@@ -3111,6 +5361,74 @@ int main() {
                                                       /*explicit_boost=*/false, /*has_prior=*/true,
                                                       /*draft_unprofiled=*/false, 0.0) == 200.0 / (double) kSlotBytes,
                 "profiled draft expert multiplies raw_used by draft_boost");
+
+        // 11d. Async swap ranker prefix monotonicity (Phase 1 + Phase 2 + kOnceCap=16 + draft boost) & miss guards
+        rm_eng.test_async_rank_prefix_monotonicity_and_validation();
+
+        // 11e. Simulated step + draft_many / draft + swap_adaptive + follow lifecycle (100% hit rate)
+        rm_eng.test_async_rank_step_draft_follow_lifecycle();
+    }
+
+#if defined(STRATA_GPU_METAL)
+    test_metal_temp_stage_reclaim_and_reseed();
+#endif
+
+    // 10. TempMmapBuf: anonymous mmap backing for >= 256 KiB staging buffers on Apple (avoids XZone malloc retention)
+    {
+        strata::poly::TempMmapBuf<uint16_t> buf;
+        require(buf.empty() && buf.size() == 0 && !buf.is_mmap(), "default TempMmapBuf is empty");
+
+        // Small allocation (< 256 KiB): stays on vector fast path.
+        buf.resize_discard(1024);
+        require(buf.size() == 1024 && !buf.is_mmap(), "2 KiB allocation stays non-mmap");
+        buf[0] = 0x1234u;
+        buf[1023] = 0x5678u;
+        require(buf[0] == 0x1234u && buf[1023] == 0x5678u, "small buffer read/write");
+
+        // Large allocation (>= 256 KiB): uses anonymous mmap on Apple, vector elsewhere.
+        constexpr size_t kLargeElems = (size_t(512) << 10) / sizeof(uint16_t);
+        buf.resize_discard(kLargeElems);
+        require(buf.size() == kLargeElems && buf.data() != nullptr, "512 KiB allocation succeeds");
+#if defined(__APPLE__)
+        require(buf.is_mmap(), "512 KiB allocation on Apple must use anonymous mmap");
+#else
+        require(!buf.is_mmap(), "512 KiB allocation on non-Apple stays on vector");
+#endif
+        require(buf[0] == 0u && buf[kLargeElems - 1] == 0u, "fresh large buffer is zero-initialized");
+        buf[0] = 0xABCDu;
+        buf[kLargeElems - 1] = 0xBEEFu;
+
+        // Shrinking reuses existing mmap without unmapping; growing remaps cleanly.
+        const uint16_t* prev_ptr = buf.data();
+        buf.resize_discard(4096);
+        require(buf.size() == 4096, "shrink preserves size");
+#if defined(__APPLE__)
+        require(buf.is_mmap() && buf.data() == prev_ptr, "shrink reuses existing mmap region");
+#endif
+        (void) prev_ptr;
+
+        constexpr size_t kBiggerElems = (size_t(1024) << 10) / sizeof(uint16_t);
+        buf.resize_discard(kBiggerElems);
+        require(buf.size() == kBiggerElems && buf[kBiggerElems - 1] == 0u, "grow to 1 MiB succeeds and zero-inits");
+        buf[kBiggerElems - 1] = 0xCAFEu;
+
+        // Move semantics transfer ownership cleanly without double-unmap.
+        strata::poly::TempMmapBuf<uint16_t> moved(std::move(buf));
+        require(buf.empty() && !buf.is_mmap(), "moved-from TempMmapBuf is empty");
+        require(moved.size() == kBiggerElems && moved[kBiggerElems - 1] == 0xCAFEu, "moved-to preserves data");
+
+        moved.release();
+        require(moved.empty() && !moved.is_mmap(), "release() unmaps and resets TempMmapBuf");
+
+        // Overflow protection throws std::bad_alloc.
+        bool threw_bad_alloc = false;
+        try {
+            strata::poly::TempMmapBuf<uint32_t> bad_buf(SIZE_MAX / sizeof(uint32_t) + 1);
+            (void) bad_buf;
+        } catch (const std::bad_alloc&) {
+            threw_bad_alloc = true;
+        }
+        require(threw_bad_alloc, "TempMmapBuf overflow must throw std::bad_alloc");
     }
 
     std::puts("prefill_ttft_test: ALL PASSED");

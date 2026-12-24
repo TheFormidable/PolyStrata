@@ -304,9 +304,9 @@ bool flash_mma_ready() {
     static const bool ready=[] {
         std::string error;
         const char* src=flash_mma_source().c_str();
-        return gpu::metal::pipeline("poly_flash_mma",src,"poly_flash_256_mma_0",error)!=nullptr &&
-               gpu::metal::pipeline("poly_flash_mma",src,"poly_flash_128_mma_0",error)!=nullptr &&
-               gpu::metal::pipeline("poly_flash_mma",src,"poly_flash_64_mma_0",error)!=nullptr;
+        return strata::poly::metal_detail::pipeline("poly_flash_mma",src,"poly_flash_256_mma_0",error)!=nullptr &&
+               strata::poly::metal_detail::pipeline("poly_flash_mma",src,"poly_flash_128_mma_0",error)!=nullptr &&
+               strata::poly::metal_detail::pipeline("poly_flash_mma",src,"poly_flash_64_mma_0",error)!=nullptr;
     }();
     return ready;
 }
@@ -315,7 +315,7 @@ bool flash_mpp_ready() {
         const char* no_mpp=std::getenv("STRATA_METAL_FLASH_NO_MPP");
         if(no_mpp && std::string(no_mpp)=="1") return false;
         std::string error;
-        return gpu::metal::pipeline("poly_flash",flash_mpp_source().c_str(),"poly_flash_g_64_1_0",error)!=nullptr;
+        return strata::poly::metal_detail::pipeline("poly_flash",flash_mpp_source().c_str(),"poly_flash_g_64_1_0",error)!=nullptr;
     }();
     return ready;
 }
@@ -324,12 +324,12 @@ bool flash256_fast_ready() {
         if(!flash_mpp_ready()) return false;
         std::string error;
         const char* src=flash_mpp_source().c_str();
-        return gpu::metal::pipeline("poly_flash",src,"poly_flash_pack_q_256",error)!=nullptr &&
-               gpu::metal::pipeline("poly_flash",src,"poly_flash_256_32x32_sg4_0",error)!=nullptr &&
-               gpu::metal::pipeline("poly_flash",src,"poly_flash_256_32x32a_sg4_0",error)!=nullptr &&
-               gpu::metal::pipeline("poly_flash",src,"poly_flash_256_dkv_32x32_sg4",error)!=nullptr &&
-               gpu::metal::pipeline("poly_flash",src,"poly_flash_256_dkv_64x64_sg8",error)!=nullptr &&
-               gpu::metal::pipeline("poly_flash",src,"poly_flash_256_tgq_32x32_sg4",error)!=nullptr;
+        return strata::poly::metal_detail::pipeline("poly_flash",src,"poly_flash_pack_q_256",error)!=nullptr &&
+               strata::poly::metal_detail::pipeline("poly_flash",src,"poly_flash_256_32x32_sg4_0",error)!=nullptr &&
+               strata::poly::metal_detail::pipeline("poly_flash",src,"poly_flash_256_32x32a_sg4_0",error)!=nullptr &&
+               strata::poly::metal_detail::pipeline("poly_flash",src,"poly_flash_256_dkv_32x32_sg4",error)!=nullptr &&
+               strata::poly::metal_detail::pipeline("poly_flash",src,"poly_flash_256_dkv_64x64_sg8",error)!=nullptr &&
+               strata::poly::metal_detail::pipeline("poly_flash",src,"poly_flash_256_tgq_32x32_sg4",error)!=nullptr;
     }();
     return ready;
 }
@@ -338,10 +338,10 @@ bool flash128_fast_ready() {
         if(!flash_mpp_ready()) return false;
         std::string error;
         const char* src=flash_mpp_source().c_str();
-        return gpu::metal::pipeline("poly_flash",src,"poly_flash_pack_q_128",error)!=nullptr &&
-               gpu::metal::pipeline("poly_flash",src,"poly_flash_128_32x32d_0",error)!=nullptr &&
-               gpu::metal::pipeline("poly_flash",src,"poly_flash_128_64x64_0",error)!=nullptr &&
-               gpu::metal::pipeline("poly_flash",src,"poly_flash_128_32x64_0",error)!=nullptr;
+        return strata::poly::metal_detail::pipeline("poly_flash",src,"poly_flash_pack_q_128",error)!=nullptr &&
+               strata::poly::metal_detail::pipeline("poly_flash",src,"poly_flash_128_32x32d_0",error)!=nullptr &&
+               strata::poly::metal_detail::pipeline("poly_flash",src,"poly_flash_128_64x64_0",error)!=nullptr &&
+               strata::poly::metal_detail::pipeline("poly_flash",src,"poly_flash_128_32x64_0",error)!=nullptr;
     }();
     return ready;
 }
@@ -398,7 +398,7 @@ void attend_batch(void*,const float* q,const uint16_t* k,const uint16_t* v,int64
                   bool whole,Kvq8 kq,Kvq8 vq,uint16_t*,uint16_t*,size_t,const float* sinks,float* ml_out,
                   const AttnBias* bias) {
     if(bias) throw std::invalid_argument("Metal attention has no bias by distance (Inkling 2)");
-    const bool common_ok=(dim==64 || dim==128 || dim==256) && !sinks && kv>0 && heads%kv==0 && gpu::metal::optimize() &&
+    const bool common_ok=(dim==64 || dim==128 || dim==256 || (dim==512 && !kq.codes)) && !sinks && kv>0 && heads%kv==0 && gpu::metal::optimize() &&
                          (!kq.codes || ((!kq.rs || kq.rs==size_t(kv)*dim) && (!vq.rs || vq.rs==size_t(kv)*dim)));
     if(!common_ok || rows<=0) {
         attend(q,k,v,pos,rows,score,rows,out,dim,heads,kv,scale,s,window,ring,whole,nullptr,0,score_n,kq,vq,sinks,0,ml_out);
@@ -436,14 +436,24 @@ void attend_batch(void*,const float* q,const uint16_t* k,const uint16_t* v,int64
         const char* e=std::getenv("STRATA_METAL_FLASH256_MMA");
         return !(e && std::string(e)=="0");
     }();
+    // A head of 512 (Gemma 4's global layers) has its own simdgroup-matrix kernel in flash_mma.metal (pure Metal 3, so
+    // it runs with or without Metal 4 / MPP) for 1 to 8 query heads a KV head over an fp16 cache;
+    // STRATA_METAL_FLASH512_MMA=0 sends it back to poly_attention.  A Q8_0 cache stays on poly_attention (common_ok):
+    // flash_mma.metal has the kernel's Q8_0 variant, but no Metal model reads a 512-wide head from a Q8_0 cache yet
+    // (Gemma 4 has no int8 cache on Metal), so nothing has checked it end to end.
+    static const bool flash512_mma=[] {
+        const char* e=std::getenv("STRATA_METAL_FLASH512_MMA");
+        return !(e && std::string(e)=="0");
+    }();
     const int per=heads/kv;
     const bool mma_ok=flash_mma_ready();
     const bool mpp_ok=flash_mpp_ready();
     const bool use_256_fast=(dim==256 && mpp_ok && flash256_mode!=Flash256Mode::Legacy && flash256_fast_ready());
     const bool use_256_mma=(dim==256 && per>=1 && per<=8 && flash256_mma && mma_ok);
-    const bool use_mpp=(!use_256_mma && mpp_ok);
+    const bool use_512_mma=(dim==512 && per>=1 && per<=8 && flash512_mma && mma_ok);
+    const bool use_mpp=(!use_256_mma && dim!=512 && mpp_ok);
     const bool use_d_mma=(!use_256_mma && !use_mpp && mma_ok && (dim==64 || dim==128));
-    if(!use_256_fast && !use_256_mma && !use_mpp && !use_d_mma) {
+    if(!use_256_fast && !use_256_mma && !use_512_mma && !use_mpp && !use_d_mma) {
         attend(q,k,v,pos,rows,score,rows,out,dim,heads,kv,scale,s,window,ring,whole,nullptr,0,score_n,kq,vq,sinks,0,ml_out);
         return;
     }
@@ -556,6 +566,13 @@ void attend_batch(void*,const float* q,const uint16_t* k,const uint16_t* v,int64
                                    threads,{af.p,11,true,nullptr,mf,sf_d});
             return;
         }
+    }
+    if(use_512_mma) {
+        const int qt=8/per;
+        push_attn_prof(q_b);
+        metal_detail::dispatch("poly_flash_mma",flash_mma_source(),"poly_flash_512_mma_0",a,s,
+                               {uint32_t(kv),uint32_t((rows+qt-1)/qt),1},128u,{a.p,11,true,nullptr,mf,sf});
+        return;
     }
     if(use_256_mma) {
         const int qt=8/per;

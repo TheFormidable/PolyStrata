@@ -2,6 +2,7 @@
 // Score V3 / V4 (monotonic uint16_t), Top-K V3 U16, STRATA_METAL_QSA_TOPK_PART_RELEASE (Apple9/M4 + Apple10),
 // and end-to-end --kv nvfp4 compatibility.
 #include "test_utils.hpp"
+#include "../src/poly/hw_topo.hpp"
 #include "../src/poly/quantized.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
@@ -152,7 +153,9 @@ int test_compile_all_kernels() {
         {"q4_qsa_score_mpp_v4_64x64_sg4_f16idx_devk_u16", 128u},
         {"q4_qsa_attend_batch_v3_mpp_q8_8",               256u},
         {"q4_qsa_attend_batch_v3_mpp_f16_8",              256u},
+        {"q4_qsa_attend_batch_v3_mpp_nvfp4_8",            256u},
         {"q4_qsa_attend_batch_v3_mpp_q8_8_nopfx",         256u},
+        {"q4_qsa_attend_batch_v3_mpp_nvfp4_8_nopfx",      256u},
     };
     int bad = 0;
     const std::string& src = md::qsa_mpp_source();
@@ -203,14 +206,24 @@ int test_qsa_prefill_v3_and_fast_parity(g::Stream s) {
     } restore{prev_opt};
     g::metal::set_optimize(true);
 
-    // 0) Policy & override checks (default OFF unless explicitly set via env).
+    // 0) Policy & override checks (tier-aware defaults + autotune=0 rollback).
     {
-        auto check_flag = [&](const char* env_name, bool (*getter)() noexcept, void (*setter)(int) noexcept) {
-            const char* env = std::getenv(env_name);
-            const bool expect_on = (env != nullptr && std::strcmp(env, "1") == 0);
+        const auto td = md::metal_tier_defaults_now();
+        auto check_flag = [&](const char* env_name, bool tier_default,
+                              bool (*getter)() noexcept, void (*setter)(int) noexcept) {
+            const int env = md::parse_optional_bool_env(env_name);
+            const bool expect_on = (env >= 0) ? (env != 0) : tier_default;
             if (getter() != expect_on) {
                 std::printf("[FAIL] %s default policy: got=%d expected=%d\n", env_name, int(getter()), int(expect_on));
                 ++bad;
+            }
+            if (env < 0) {
+                md::set_metal_autotune_override_for_test(0);
+                if (getter()) {
+                    std::printf("[FAIL] %s autotune=0 rollback\n", env_name);
+                    ++bad;
+                }
+                md::set_metal_autotune_override_for_test(-1);
             }
             setter(1);
             if (!getter()) { std::printf("[FAIL] %s override(1)\n", env_name); ++bad; }
@@ -219,9 +232,10 @@ int test_qsa_prefill_v3_and_fast_parity(g::Stream s) {
             setter(-1);
             if (getter() != expect_on) { std::printf("[FAIL] %s override(-1)\n", env_name); ++bad; }
         };
-        check_flag("STRATA_METAL_QSA_PREFILL_V3", md::q4_qsa_prefill_v3_enabled, md::set_qsa_prefill_v3_for_test);
-        check_flag("STRATA_METAL_QSA_PREFILL_V3_FAST", md::q4_qsa_prefill_v3_fast_enabled,
-                   md::set_qsa_prefill_v3_fast_for_test);
+        check_flag("STRATA_METAL_QSA_PREFILL_V3", td.qsa_prefill_v3,
+                   md::q4_qsa_prefill_v3_enabled, md::set_qsa_prefill_v3_for_test);
+        check_flag("STRATA_METAL_QSA_PREFILL_V3_FAST", td.qsa_prefill_v3_fast,
+                   md::q4_qsa_prefill_v3_fast_enabled, md::set_qsa_prefill_v3_fast_for_test);
     }
 
     constexpr int kDim = 256;
@@ -281,6 +295,25 @@ int test_qsa_prefill_v3_and_fast_parity(g::Stream s) {
             v_q8_deq[ci] = float(vc_h[ci]) * float(sfv);
         }
     }
+    const size_t nv4_hb = p::kv_nvfp4_bytes_per_head(kDim);
+    const size_t nv4_bytes = size_t(kCells) * size_t(kNKv) * nv4_hb;
+    Buffer dk_nv4(nv4_bytes), dv_nv4(nv4_bytes);
+    p::q4_kv_store_nvfp4(dk_src.as(), dv_src.as(), dk_nv4.as<uint8_t>(), dv_nv4.as<uint8_t>(),
+                         kNKv, kDim, /*pos=*/0, kCells, s, /*ring=*/0);
+    ck(g::stream_synchronize(s));
+
+    const auto knv4_h = dk_nv4.read<uint8_t>(nv4_bytes);
+    const auto vnv4_h = dv_nv4.read<uint8_t>(nv4_bytes);
+    std::vector<float> k_nv4_deq(k_src.size()), v_nv4_deq(v_src.size());
+    for (int r = 0; r < kCells; ++r) {
+        for (int kvh = 0; kvh < kNKv; ++kvh) {
+            const size_t src_off = (size_t(r) * size_t(kNKv) + size_t(kvh)) * nv4_hb;
+            const size_t dst_off = (size_t(r) * size_t(kNKv) + size_t(kvh)) * size_t(kDim);
+            p::kv_nvfp4_dequantize_head_host(knv4_h.data() + src_off, kDim, k_nv4_deq.data() + dst_off);
+            p::kv_nvfp4_dequantize_head_host(vnv4_h.data() + src_off, kDim, v_nv4_deq.data() + dst_off);
+        }
+    }
+
     p::Kvq8 kq8_contig = {kc.as<int8_t>(), ks.as<uint16_t>(), size_t(kv_elems)};
     p::Kvq8 vq8_contig = {vc.as<int8_t>(), vs.as<uint16_t>(), size_t(kv_elems)};
 
@@ -460,19 +493,22 @@ int test_qsa_prefill_v3_and_fast_parity(g::Stream s) {
     const auto ref_q8_r200 = cpu_attend_ref(q_h, k_q8_deq, v_q8_deq, ids_h, cnt_h, kRows, kCap, /*ring=*/200);
     const auto ref_f16_r0 = cpu_attend_ref(q_h, k_f16_deq, v_f16_deq, ids_h, cnt_h, kRows, kCap, /*ring=*/0);
     const auto ref_f16_r200 = cpu_attend_ref(q_h, k_f16_deq, v_f16_deq, ids_h, cnt_h, kRows, kCap, /*ring=*/200);
+    const auto ref_nv4_r0 = cpu_attend_ref(q_h, k_nv4_deq, v_nv4_deq, ids_h, cnt_h, kRows, kCap, /*ring=*/0);
+    const auto ref_nv4_r200 = cpu_attend_ref(q_h, k_nv4_deq, v_nv4_deq, ids_h, cnt_h, kRows, kCap, /*ring=*/200);
 
-    // 1) Zero-alloc + parity across V3 (q8/f16, ring=0/200, big/small part_buf, 4B-aligned sel_ids) and V3-Fast.
+    // 1) Zero-alloc + parity across V3 (q8/f16/nvfp4, ring=0/200, big/small part_buf, 4B-aligned sel_ids) and V3-Fast.
     int v3_bad = 0;
     const size_t alloc_before = g::metal::current_allocated_bytes();
     const size_t store_before = md::q4_qsa_mpp_store_bytes();
-    for (int is_q8 : {1, 0}) {
+    for (int kv_fmt : {1, 0, 2}) {
+        const char* fmt_name = (kv_fmt == 1) ? "q8" : (kv_fmt == 2 ? "nvfp4" : "f16");
         for (int ring : {0, 200}) {
             for (int small_part : {0, 1}) {
                 for (int off4 : {0, 1}) {
-                    const uint16_t* k16 = is_q8 ? nullptr : dk_f16.as<uint16_t>();
-                    const uint16_t* v16 = is_q8 ? nullptr : dv_f16.as<uint16_t>();
-                    p::Kvq8 kq = is_q8 ? kq8_contig : p::Kvq8{};
-                    p::Kvq8 vq = is_q8 ? vq8_contig : p::Kvq8{};
+                    const uint16_t* k16 = (kv_fmt == 0) ? dk_f16.as<uint16_t>() : nullptr;
+                    const uint16_t* v16 = (kv_fmt == 0) ? dv_f16.as<uint16_t>() : nullptr;
+                    p::Kvq8 kq = (kv_fmt == 1) ? kq8_contig : p::Kvq8{};
+                    p::Kvq8 vq = (kv_fmt == 1) ? vq8_contig : p::Kvq8{};
                     const int32_t* ids_ptr = off4 ? (d_ids_off4.as<int32_t>() + 1) : d_ids_aligned.as<int32_t>();
                     float* pb = small_part ? d_part_small.as() : d_part_big.as();
                     const size_t pf = small_part ? part_small_floats : part_big_floats;
@@ -480,25 +516,38 @@ int test_qsa_prefill_v3_and_fast_parity(g::Stream s) {
                     md::set_qsa_prefill_v3_for_test(1);
                     md::set_qsa_prefill_v3_fast_for_test(0);
                     ck(g::memset_async(d_out_v3.ptr, 0xFF, q_h.size() * sizeof(float), s));
-                    p::q4_qsa_attend(dq.as(), k16, v16, kq, vq, ids_ptr, kCap, d_cnt.as<int32_t>(),
-                                     d_out_v3.as(), pb, pf, kDim, kNHead, kNKv, kRows, scale, ring, s);
+                    if (kv_fmt == 2) {
+                        p::q4_qsa_attend_nvfp4(dq.as(), dk_nv4.as<uint8_t>(), dv_nv4.as<uint8_t>(), ids_ptr, kCap,
+                                               d_cnt.as<int32_t>(), d_out_v3.as(), pb, pf, kDim, kNHead, kNKv,
+                                               kRows, scale, ring, s);
+                    } else {
+                        p::q4_qsa_attend(dq.as(), k16, v16, kq, vq, ids_ptr, kCap, d_cnt.as<int32_t>(),
+                                         d_out_v3.as(), pb, pf, kDim, kNHead, kNKv, kRows, scale, ring, s);
+                    }
 
                     md::set_qsa_prefill_v3_fast_for_test(1);
                     ck(g::memset_async(d_out_fast.ptr, 0xFF, q_h.size() * sizeof(float), s));
-                    p::q4_qsa_attend(dq.as(), k16, v16, kq, vq, ids_ptr, kCap, d_cnt.as<int32_t>(),
-                                     d_out_fast.as(), pb, pf, kDim, kNHead, kNKv, kRows, scale, ring, s);
+                    if (kv_fmt == 2) {
+                        p::q4_qsa_attend_nvfp4(dq.as(), dk_nv4.as<uint8_t>(), dv_nv4.as<uint8_t>(), ids_ptr, kCap,
+                                               d_cnt.as<int32_t>(), d_out_fast.as(), pb, pf, kDim, kNHead, kNKv,
+                                               kRows, scale, ring, s);
+                    } else {
+                        p::q4_qsa_attend(dq.as(), k16, v16, kq, vq, ids_ptr, kCap, d_cnt.as<int32_t>(),
+                                         d_out_fast.as(), pb, pf, kDim, kNHead, kNKv, kRows, scale, ring, s);
+                    }
                     ck(g::stream_synchronize(s));
 
-                    const auto& ref = is_q8 ? (ring ? ref_q8_r200 : ref_q8_r0)
-                                            : (ring ? ref_f16_r200 : ref_f16_r0);
+                    const auto& ref = (kv_fmt == 1) ? (ring ? ref_q8_r200 : ref_q8_r0)
+                                    : (kv_fmt == 2 ? (ring ? ref_nv4_r200 : ref_nv4_r0)
+                                                   : (ring ? ref_f16_r200 : ref_f16_r0));
                     const auto got_v3 = d_out_v3.read(q_h.size());
                     const auto got_fast = d_out_fast.read(q_h.size());
                     char lbl[128];
                     std::snprintf(lbl, sizeof(lbl), "v3 %s r=%d sm=%d off4=%d",
-                                  is_q8 ? "q8" : "f16", ring, small_part, off4);
+                                  fmt_name, ring, small_part, off4);
                     v3_bad += check_attend(got_v3, ref, ids_h, cnt_h, kRows, kCap, lbl);
                     std::snprintf(lbl, sizeof(lbl), "v3_fast %s r=%d sm=%d off4=%d",
-                                  is_q8 ? "q8" : "f16", ring, small_part, off4);
+                                  fmt_name, ring, small_part, off4);
                     v3_bad += check_attend(got_fast, ref, ids_h, cnt_h, kRows, kCap, lbl);
                     // V3-Fast vs V3 must agree tightly (identical math; nopfx merely skips ring modulo).
                     float diff_vf = 0.0f;
@@ -507,7 +556,7 @@ int test_qsa_prefill_v3_and_fast_parity(g::Stream s) {
                     }
                     if (diff_vf > 1e-6f) {
                         std::printf("[FAIL] v3_fast vs v3 %s r=%d sm=%d off4=%d: max_diff=%g\n",
-                                    is_q8 ? "q8" : "f16", ring, small_part, off4, diff_vf);
+                                    fmt_name, ring, small_part, off4, diff_vf);
                         ++v3_bad;
                     }
                 }
@@ -523,18 +572,83 @@ int test_qsa_prefill_v3_and_fast_parity(g::Stream s) {
         ++v3_bad;
     }
 
-    // 2) Negative alignment guard: misaligned sel_ids (+2 B) must reject cleanly in raw V3.
+    // 2) Negative alignment guards: misaligned sel_ids (+2 B) or NVFP4 pools (+2 B) must reject cleanly in raw V3.
     {
         const auto* mis_ids = reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(d_ids_aligned.ptr) + 2);
+        const auto* mis_k_nv4 = reinterpret_cast<const uint8_t*>(dk_nv4.ptr) + 2;
+        const auto* mis_v_nv4 = reinterpret_cast<const uint8_t*>(dv_nv4.ptr) + 2;
         if (md::q4_qsa_attend_v3_raw(dq.as(), nullptr, nullptr, kq8_contig, vq8_contig, mis_ids, kCap,
                                      d_cnt.as<int32_t>(), d_out_v3.as(), d_part_big.as(), part_big_floats,
                                      kDim, kNHead, kNKv, kRows, scale, 0, s)) {
             std::printf("[FAIL] prefill_v3 failed to reject 2B-misaligned sel_ids\n");
             ++v3_bad;
         }
+        if (md::q4_qsa_attend_v3_nvfp4_raw(dq.as(), dk_nv4.as<uint8_t>(), dv_nv4.as<uint8_t>(), mis_ids, kCap,
+                                           d_cnt.as<int32_t>(), d_out_v3.as(), d_part_big.as(), part_big_floats,
+                                           kDim, kNHead, kNKv, kRows, scale, 0, s) ||
+            md::q4_qsa_attend_v3_nvfp4_raw(dq.as(), mis_k_nv4, dv_nv4.as<uint8_t>(), d_ids_aligned.as<int32_t>(),
+                                           kCap, d_cnt.as<int32_t>(), d_out_v3.as(), d_part_big.as(), part_big_floats,
+                                           kDim, kNHead, kNKv, kRows, scale, 0, s) ||
+            md::q4_qsa_attend_v3_nvfp4_raw(dq.as(), dk_nv4.as<uint8_t>(), mis_v_nv4, d_ids_aligned.as<int32_t>(),
+                                           kCap, d_cnt.as<int32_t>(), d_out_v3.as(), d_part_big.as(), part_big_floats,
+                                           kDim, kNHead, kNKv, kRows, scale, 0, s)) {
+            std::printf("[FAIL] prefill_v3 nvfp4 failed to reject 2B-misaligned sel_ids or NVFP4 pool\n");
+            ++v3_bad;
+        }
     }
 
-    std::printf("[%s] test_qsa_prefill_v3_and_fast_parity (q8/f16, ring=0/200, multi-chunk, off4, nopfx, 0 B alloc; %d failures)\n",
+    // 3) 2-segment KV CoW guard: when has_cow == true (non-null QsaKv2Seg with pfx_len > 0) and
+    //    QSA_PREFILL_V3=1 (and _FAST=1), q4_qsa_attend_nvfp4 must bypass single-segment V3 and fall
+    //    through cleanly to the 2-segment CoW kernel.
+    {
+        constexpr int kPfxLen = 192;
+        static_assert(kPfxLen > 0 && kPfxLen < kCells);
+        const size_t pfx_bytes = size_t(kPfxLen) * size_t(kNKv) * nv4_hb;
+        const size_t sfx_bytes = size_t(kCells - kPfxLen) * size_t(kNKv) * nv4_hb;
+        Buffer dk_pfx(pfx_bytes), dv_pfx(pfx_bytes), dk_sfx(sfx_bytes), dv_sfx(sfx_bytes);
+        dk_pfx.put(knv4_h.data(), pfx_bytes);
+        dv_pfx.put(vnv4_h.data(), pfx_bytes);
+        dk_sfx.put(knv4_h.data() + pfx_bytes, sfx_bytes);
+        dv_sfx.put(vnv4_h.data() + pfx_bytes, sfx_bytes);
+
+        p::QsaKv2Seg cow_pfx{};
+        cow_pfx.k_nvfp4 = dk_pfx.as<uint8_t>();
+        cow_pfx.v_nvfp4 = dv_pfx.as<uint8_t>();
+        cow_pfx.pfx_len = kPfxLen;
+
+        Buffer d_out_cow_off(q_h.size() * sizeof(float));
+        Buffer d_out_cow_v3(q_h.size() * sizeof(float));
+        md::set_qsa_prefill_v3_for_test(0);
+        md::set_qsa_prefill_v3_fast_for_test(0);
+        ck(g::memset_async(d_out_cow_off.ptr, 0xFF, q_h.size() * sizeof(float), s));
+        p::q4_qsa_attend_nvfp4(dq.as(), dk_sfx.as<uint8_t>(), dv_sfx.as<uint8_t>(),
+                               d_ids_aligned.as<int32_t>(), kCap, d_cnt.as<int32_t>(),
+                               d_out_cow_off.as(), d_part_big.as(), part_big_floats,
+                               kDim, kNHead, kNKv, kRows, scale, /*ring=*/0, s, &cow_pfx);
+
+        md::set_qsa_prefill_v3_for_test(1);
+        md::set_qsa_prefill_v3_fast_for_test(1);
+        ck(g::memset_async(d_out_cow_v3.ptr, 0xFF, q_h.size() * sizeof(float), s));
+        p::q4_qsa_attend_nvfp4(dq.as(), dk_sfx.as<uint8_t>(), dv_sfx.as<uint8_t>(),
+                               d_ids_aligned.as<int32_t>(), kCap, d_cnt.as<int32_t>(),
+                               d_out_cow_v3.as(), d_part_big.as(), part_big_floats,
+                               kDim, kNHead, kNKv, kRows, scale, /*ring=*/0, s, &cow_pfx);
+        ck(g::stream_synchronize(s));
+
+        const auto got_cow_off = d_out_cow_off.read(q_h.size());
+        const auto got_cow_v3 = d_out_cow_v3.read(q_h.size());
+        v3_bad += check_attend(got_cow_v3, ref_nv4_r0, ids_h, cnt_h, kRows, kCap, "v3_nvfp4_cow_bypass");
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < got_cow_off.size(); ++i) {
+            max_diff = std::max(max_diff, std::abs(got_cow_v3[i] - got_cow_off[i]));
+        }
+        if (max_diff != 0.0f) {
+            std::printf("[FAIL] v3_nvfp4_cow_bypass: V3=1 diverged from CoW baseline (max_diff=%g)\n", max_diff);
+            ++v3_bad;
+        }
+    }
+
+    std::printf("[%s] test_qsa_prefill_v3_and_fast_parity (q8/f16/nvfp4, ring=0/200, multi-chunk, off4, nopfx, cow-bypass, 0 B alloc; %d failures)\n",
                 v3_bad == 0 ? "PASS" : "FAIL", v3_bad);
     bad += v3_bad;
     return bad;
@@ -555,12 +669,22 @@ int test_qsa_score_v3_v4_and_topk_u16_parity(g::Stream s) {
 
     // 0) Policy & override checks + CPU uint16 encoder edge invariants.
     {
-        auto check_flag = [&](const char* env_name, bool (*getter)() noexcept, void (*setter)(int) noexcept) {
-            const char* env = std::getenv(env_name);
-            const bool expect_on = (env != nullptr && std::strcmp(env, "1") == 0);
+        const auto td = md::metal_tier_defaults_now();
+        auto check_flag = [&](const char* env_name, bool tier_default,
+                              bool (*getter)() noexcept, void (*setter)(int) noexcept) {
+            const int env = md::parse_optional_bool_env(env_name);
+            const bool expect_on = (env >= 0) ? (env != 0) : tier_default;
             if (getter() != expect_on) {
                 std::printf("[FAIL] %s default policy: got=%d expected=%d\n", env_name, int(getter()), int(expect_on));
                 ++bad;
+            }
+            if (env < 0) {
+                md::set_metal_autotune_override_for_test(0);
+                if (getter()) {
+                    std::printf("[FAIL] %s autotune=0 rollback\n", env_name);
+                    ++bad;
+                }
+                md::set_metal_autotune_override_for_test(-1);
             }
             setter(1);
             if (!getter()) { std::printf("[FAIL] %s override(1)\n", env_name); ++bad; }
@@ -569,8 +693,10 @@ int test_qsa_score_v3_v4_and_topk_u16_parity(g::Stream s) {
             setter(-1);
             if (getter() != expect_on) { std::printf("[FAIL] %s override(-1)\n", env_name); ++bad; }
         };
-        check_flag("STRATA_METAL_QSA_SCORE_V3", p::q4_metal_qsa_score_v3_enabled, p::set_qsa_score_v3_for_test);
-        check_flag("STRATA_METAL_QSA_SCORE_V4", md::qsa_score_v4_enabled, md::set_qsa_score_v4_for_test);
+        check_flag("STRATA_METAL_QSA_SCORE_V3", td.qsa_score_v3,
+                   p::q4_metal_qsa_score_v3_enabled, p::set_qsa_score_v3_for_test);
+        check_flag("STRATA_METAL_QSA_SCORE_V4", td.qsa_score_v4,
+                   md::qsa_score_v4_enabled, md::set_qsa_score_v4_for_test);
 
         if (cpu_encode_qsa_score_u16(-0.0f, false) != 1u ||
             cpu_encode_qsa_score_u16(+0.0f, false) != 1u ||
@@ -1078,7 +1204,7 @@ int test_qsa_score_v3_v4_and_topk_u16_parity(g::Stream s) {
 // End-to-end --kv nvfp4 compatibility parity:
 // 1) Score V3/V4 + Top-K U16 writing into shared `score_` buffer, followed by `q4_qsa_attend_nvfp4` reusing
 //    that exact same `score_` buffer as `part_buf` (mirroring Qwen4::attn()!).
-// 2) Verify `QSA_PREFILL_V3` / `QSA_PREFILL_V3_FAST` never interferes with `q4_qsa_attend_nvfp4` (bitwise identical).
+// 2) Verify opt-in `QSA_PREFILL_V3` / `QSA_PREFILL_V3_FAST` on `q4_qsa_attend_nvfp4` matches the default MMA path.
 int test_qsa_score_v3_v4_with_nvfp4_kv_parity(g::Stream s) {
     int bad = 0;
     const bool prev_opt = g::metal::optimize();
@@ -1176,7 +1302,7 @@ int test_qsa_score_v3_v4_with_nvfp4_kv_parity(g::Stream s) {
                                d_out_ref.as(), d_shared.as(), shared_floats,
                                kDim, kNHead, kNKv, rows, scale, /*ring=*/0, s);
 
-        // Verify QSA_PREFILL_V3 / V3_FAST flags have ZERO effect on q4_qsa_attend_nvfp4 (bitwise identical).
+        // Verify opt-in QSA_PREFILL_V3 / V3_FAST on q4_qsa_attend_nvfp4 matches default batch MMA path.
         md::set_qsa_prefill_v3_for_test(1);
         md::set_qsa_prefill_v3_fast_for_test(1);
         ck(g::memset_async(d_out_ref_v3flag.ptr, 0xFF, h_q.size() * sizeof(float), s));
@@ -1187,9 +1313,26 @@ int test_qsa_score_v3_v4_with_nvfp4_kv_parity(g::Stream s) {
         ck(g::stream_synchronize(s));
         const auto out_ref = d_out_ref.read(h_q.size());
         const auto out_ref_v3f = d_out_ref_v3flag.read(h_q.size());
-        if (std::memcmp(out_ref.data(), out_ref_v3f.data(), out_ref.size() * sizeof(float)) != 0) {
-            std::printf("[FAIL] nvfp4_kv rows=%d: QSA_PREFILL_V3/V3_FAST altered q4_qsa_attend_nvfp4 output!\n", rows);
-            ++bad;
+        {
+            int nans = 0;
+            float max_abs = 0.0f;
+            double dot = 0.0, ng = 0.0, nr = 0.0;
+            for (size_t i = 0; i < out_ref.size(); ++i) {
+                if (!std::isfinite(out_ref_v3f[i]) || !std::isfinite(out_ref[i])) {
+                    ++nans;
+                    continue;
+                }
+                max_abs = std::max(max_abs, std::abs(out_ref_v3f[i] - out_ref[i]));
+                dot += double(out_ref_v3f[i]) * double(out_ref[i]);
+                ng += double(out_ref_v3f[i]) * double(out_ref_v3f[i]);
+                nr += double(out_ref[i]) * double(out_ref[i]);
+            }
+            const double cos_sim = (ng > 0.0 && nr > 0.0) ? (dot / (std::sqrt(ng) * std::sqrt(nr))) : 0.0;
+            if (nans > 0 || max_abs > 5e-3f || cos_sim < 0.99999) {
+                std::printf("[FAIL] nvfp4_kv rows=%d: QSA_PREFILL_V3/V3_FAST vs MMA mismatch max_abs=%g cos=%.7f nans=%d\n",
+                            rows, max_abs, cos_sim, nans);
+                ++bad;
+            }
         }
 
         // Candidate (both Score V3 and Score V4): score_v3_u16 -> topk_v3_u16 -> q4_qsa_attend_nvfp4 reusing d_shared!
@@ -1253,14 +1396,22 @@ int test_qsa_topk_part_release_and_capture_pin(g::Stream s) {
     } restore{prev_opt};
     g::metal::set_optimize(true);
 
-    // 1) Policy check: NO is_apple10() gate — honors env and override directly on Apple9/M4 and Apple10!
+    // 1) Policy check: NO is_apple10() gate — honors env, tier default, autotune=0 rollback, and override on Apple9/M4 and Apple10!
     {
-        const char* env = std::getenv("STRATA_METAL_QSA_TOPK_PART_RELEASE");
-        const bool expect_on = (env != nullptr && std::strcmp(env, "1") == 0);
+        const int env = md::parse_optional_bool_env("STRATA_METAL_QSA_TOPK_PART_RELEASE");
+        const bool expect_on = (env >= 0) ? (env != 0) : md::metal_tier_defaults_now().qsa_topk_part_release;
         if (p::q4_metal_qsa_topk_part_release_enabled() != expect_on) {
             std::printf("[FAIL] QSA_TOPK_PART_RELEASE policy: got=%d expected=%d\n",
                         int(p::q4_metal_qsa_topk_part_release_enabled()), int(expect_on));
             ++bad;
+        }
+        if (env < 0) {
+            md::set_metal_autotune_override_for_test(0);
+            if (p::q4_metal_qsa_topk_part_release_enabled()) {
+                std::printf("[FAIL] QSA_TOPK_PART_RELEASE autotune=0 rollback failed\n");
+                ++bad;
+            }
+            md::set_metal_autotune_override_for_test(-1);
         }
         p::set_qsa_topk_part_release_for_test(1);
         if (!p::q4_metal_qsa_topk_part_release_enabled()) {
@@ -1379,12 +1530,22 @@ int test_qsa_topk_part_release_and_capture_pin(g::Stream s) {
 
 int test_qsa_policy_and_cpu_invariants() {
     int bad = 0;
-    auto check_flag = [&](const char* env_name, bool (*getter)() noexcept, void (*setter)(int) noexcept) {
-        const char* env = std::getenv(env_name);
-        const bool expect_on = (env != nullptr && std::strcmp(env, "1") == 0);
+    const auto td = md::metal_tier_defaults_now();
+    auto check_flag = [&](const char* env_name, bool tier_default,
+                          bool (*getter)() noexcept, void (*setter)(int) noexcept) {
+        const int env = md::parse_optional_bool_env(env_name);
+        const bool expect_on = (env >= 0) ? (env != 0) : tier_default;
         if (getter() != expect_on) {
             std::printf("[FAIL] %s default policy: got=%d expected=%d\n", env_name, int(getter()), int(expect_on));
             ++bad;
+        }
+        if (env < 0) {
+            md::set_metal_autotune_override_for_test(0);
+            if (getter()) {
+                std::printf("[FAIL] %s autotune=0 rollback\n", env_name);
+                ++bad;
+            }
+            md::set_metal_autotune_override_for_test(-1);
         }
         setter(1);
         if (!getter()) { std::printf("[FAIL] %s override(1)\n", env_name); ++bad; }
@@ -1393,13 +1554,112 @@ int test_qsa_policy_and_cpu_invariants() {
         setter(-1);
         if (getter() != expect_on) { std::printf("[FAIL] %s override(-1)\n", env_name); ++bad; }
     };
-    check_flag("STRATA_METAL_QSA_PREFILL_V3", md::q4_qsa_prefill_v3_enabled, md::set_qsa_prefill_v3_for_test);
-    check_flag("STRATA_METAL_QSA_PREFILL_V3_FAST", md::q4_qsa_prefill_v3_fast_enabled,
-               md::set_qsa_prefill_v3_fast_for_test);
-    check_flag("STRATA_METAL_QSA_SCORE_V3", p::q4_metal_qsa_score_v3_enabled, p::set_qsa_score_v3_for_test);
-    check_flag("STRATA_METAL_QSA_SCORE_V4", md::qsa_score_v4_enabled, md::set_qsa_score_v4_for_test);
-    check_flag("STRATA_METAL_QSA_TOPK_PART_RELEASE", p::q4_metal_qsa_topk_part_release_enabled,
-               p::set_qsa_topk_part_release_for_test);
+    check_flag("STRATA_METAL_QSA_PREFILL_V3", td.qsa_prefill_v3,
+               md::q4_qsa_prefill_v3_enabled, md::set_qsa_prefill_v3_for_test);
+    check_flag("STRATA_METAL_QSA_PREFILL_V3_FAST", td.qsa_prefill_v3_fast,
+               md::q4_qsa_prefill_v3_fast_enabled, md::set_qsa_prefill_v3_fast_for_test);
+    check_flag("STRATA_METAL_QSA_SCORE_V3", td.qsa_score_v3,
+               p::q4_metal_qsa_score_v3_enabled, p::set_qsa_score_v3_for_test);
+    check_flag("STRATA_METAL_QSA_SCORE_V4", td.qsa_score_v4,
+               md::qsa_score_v4_enabled, md::set_qsa_score_v4_for_test);
+    check_flag("STRATA_METAL_QSA_TOPK_PART_RELEASE", td.qsa_topk_part_release,
+               p::q4_metal_qsa_topk_part_release_enabled, p::set_qsa_topk_part_release_for_test);
+
+    // Tier-matrix policy check for STRATA_METAL_QSA_TOPK_PART_RELEASE:
+    // Verified Apple9 tiers (M4 <= 24 GiB, M3 8..10c 24 GiB) and Apple10 >= 64 GiB ON when autotune ON;
+    // unmeasured M3-16G/M3-10c-18G/M3-Pro-14c-18G/M3-14c-24G/M3-16c-24G/M3-32G/M3-7c/M2-24G/M4-32G/M4-Pro-20c/Apple10-48G OFF;
+    // AUTOTUNE=0 OFF; explicit =0/=1 wins.
+    {
+        const char* orig_env_raw = std::getenv("STRATA_METAL_QSA_TOPK_PART_RELEASE");
+        const bool had_env = orig_env_raw != nullptr;
+        const std::string orig_env = had_env ? orig_env_raw : "";
+        struct PolicyRestore {
+            bool had_env;
+            std::string orig_env;
+            ~PolicyRestore() {
+                p::set_qsa_topk_part_release_for_test(-1);
+                md::set_metal_autotune_override_for_test(-1);
+                md::set_hw_topo_override_for_test(nullptr);
+                if (had_env) setenv("STRATA_METAL_QSA_TOPK_PART_RELEASE", orig_env.c_str(), 1);
+                else unsetenv("STRATA_METAL_QSA_TOPK_PART_RELEASE");
+            }
+        } pr{had_env, orig_env};
+
+        constexpr uint64_t GiB = uint64_t(1) << 30;
+        auto make_topo = [&](bool a10, int gen, int cores, uint64_t ram_gib) {
+            md::MetalHwTopo t{};
+            t.is_apple10 = a10;
+            t.gpu_gen = gen;
+            t.gpu_cores = cores;
+            t.host_ram_bytes = ram_gib * GiB;
+            return t;
+        };
+        unsetenv("STRATA_METAL_QSA_TOPK_PART_RELEASE");
+        md::set_metal_autotune_override_for_test(1);
+
+        const md::MetalHwTopo m4_16 = make_topo(false, 16, 10, 16);
+        const md::MetalHwTopo m3_8c_24 = make_topo(false, 15, 8, 24);
+        const md::MetalHwTopo m3_10c_24 = make_topo(false, 15, 10, 24);
+        const md::MetalHwTopo m3_16 = make_topo(false, 15, 10, 16);
+        const md::MetalHwTopo m3_10c_18 = make_topo(false, 15, 10, 18);
+        const md::MetalHwTopo m3_pro_14c_18 = make_topo(false, 15, 14, 18);
+        const md::MetalHwTopo m3_14c_24 = make_topo(false, 15, 14, 24);
+        const md::MetalHwTopo m3_16c_24 = make_topo(false, 15, 16, 24);
+        const md::MetalHwTopo m3_32 = make_topo(false, 15, 10, 32);
+        const md::MetalHwTopo m3_7c_24 = make_topo(false, 15, 7, 24);
+        const md::MetalHwTopo m2_24 = make_topo(false, 14, 10, 24);
+        const md::MetalHwTopo m4_32 = make_topo(false, 16, 10, 32);
+        const md::MetalHwTopo m4_pro = make_topo(false, 16, 20, 24);
+        const md::MetalHwTopo a10_48 = make_topo(true, 17, 20, 48);
+        const md::MetalHwTopo a10_64 = make_topo(true, 17, 20, 64);
+
+        md::set_hw_topo_override_for_test(&m4_16);
+        if (!p::q4_metal_qsa_topk_part_release_enabled()) { std::printf("[FAIL] QSA_TOPK_PART_RELEASE M4-16G default ON\n"); ++bad; }
+        md::set_metal_autotune_override_for_test(0);
+        if (p::q4_metal_qsa_topk_part_release_enabled()) { std::printf("[FAIL] QSA_TOPK_PART_RELEASE AUTOTUNE=0 rollback\n"); ++bad; }
+        md::set_metal_autotune_override_for_test(1);
+
+        for (const md::MetalHwTopo* m3_on : {&m3_8c_24, &m3_10c_24}) {
+            md::set_hw_topo_override_for_test(m3_on);
+            if (!p::q4_metal_qsa_topk_part_release_enabled()) { std::printf("[FAIL] QSA_TOPK_PART_RELEASE M3-24G default ON\n"); ++bad; }
+        }
+        md::set_hw_topo_override_for_test(&m3_10c_24);
+        md::set_metal_autotune_override_for_test(0);
+        if (p::q4_metal_qsa_topk_part_release_enabled()) { std::printf("[FAIL] QSA_TOPK_PART_RELEASE M3-24G AUTOTUNE=0 rollback\n"); ++bad; }
+        md::set_metal_autotune_override_for_test(1);
+
+        for (const md::MetalHwTopo* off_t : {&m3_16, &m3_10c_18, &m3_pro_14c_18, &m3_14c_24, &m3_16c_24,
+                                             &m3_32, &m3_7c_24, &m2_24, &m4_32, &m4_pro, &a10_48}) {
+            md::set_hw_topo_override_for_test(off_t);
+            if (p::q4_metal_qsa_topk_part_release_enabled()) {
+                std::printf("[FAIL] QSA_TOPK_PART_RELEASE unmeasured default OFF (a10=%d gen=%d c=%d ram=%lluG)\n",
+                            int(off_t->is_apple10), off_t->gpu_gen, off_t->gpu_cores,
+                            static_cast<unsigned long long>(off_t->host_ram_bytes >> 30));
+                ++bad;
+            }
+        }
+        md::set_hw_topo_override_for_test(&a10_64);
+        if (!p::q4_metal_qsa_topk_part_release_enabled()) { std::printf("[FAIL] QSA_TOPK_PART_RELEASE A10-64G default ON\n"); ++bad; }
+        md::set_metal_autotune_override_for_test(0);
+        if (p::q4_metal_qsa_topk_part_release_enabled()) { std::printf("[FAIL] QSA_TOPK_PART_RELEASE A10-64G AUTOTUNE=0 rollback\n"); ++bad; }
+        md::set_metal_autotune_override_for_test(1);
+
+        md::set_hw_topo_override_for_test(&a10_48);
+        setenv("STRATA_METAL_QSA_TOPK_PART_RELEASE", "1", 1);
+        if (!p::q4_metal_qsa_topk_part_release_enabled()) { std::printf("[FAIL] QSA_TOPK_PART_RELEASE explicit =1 on A10-48G\n"); ++bad; }
+        md::set_hw_topo_override_for_test(&a10_64);
+        setenv("STRATA_METAL_QSA_TOPK_PART_RELEASE", "0", 1);
+        if (p::q4_metal_qsa_topk_part_release_enabled()) { std::printf("[FAIL] QSA_TOPK_PART_RELEASE explicit =0 on A10-64G\n"); ++bad; }
+        md::set_hw_topo_override_for_test(&m4_16);
+        setenv("STRATA_METAL_QSA_TOPK_PART_RELEASE", "0", 1);
+        if (p::q4_metal_qsa_topk_part_release_enabled()) { std::printf("[FAIL] QSA_TOPK_PART_RELEASE explicit =0 on M4-16G\n"); ++bad; }
+        md::set_hw_topo_override_for_test(&m3_10c_24);
+        if (p::q4_metal_qsa_topk_part_release_enabled()) { std::printf("[FAIL] QSA_TOPK_PART_RELEASE explicit =0 on M3-24G\n"); ++bad; }
+        p::set_qsa_topk_part_release_for_test(1);
+        if (!p::q4_metal_qsa_topk_part_release_enabled()) { std::printf("[FAIL] QSA_TOPK_PART_RELEASE override(1)\n"); ++bad; }
+        p::set_qsa_topk_part_release_for_test(0);
+        if (p::q4_metal_qsa_topk_part_release_enabled()) { std::printf("[FAIL] QSA_TOPK_PART_RELEASE override(0)\n"); ++bad; }
+    }
 
     if (cpu_encode_qsa_score_u16(-0.0f, false) != 1u ||
         cpu_encode_qsa_score_u16(+0.0f, false) != 1u ||

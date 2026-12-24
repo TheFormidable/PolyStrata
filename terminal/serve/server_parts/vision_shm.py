@@ -13,14 +13,19 @@ import itertools
 import mmap
 import os
 import secrets
+import struct
 import sys
 import threading
+import urllib.parse
 from pathlib import Path
 
 _SEQ_LOCK = threading.Lock()
 _SEQ = itertools.count(1)
 _LIVE_LOCK = threading.Lock()
 _LIVE_POSIX_SHM: set[str] = set()
+_POSIX_SHM_NAME_MAX = 30
+_MIN_POSIX_RAND_HEX = 4
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
 
 
 def shm_enabled() -> bool:
@@ -35,12 +40,21 @@ def next_shm_name(prefix: str = "sv") -> str:
     rand_x = secrets.token_hex(8)
     if os.name == "nt":
         return f"Local\\{prefix}_{pid_x}_{seq_x}_{rand_x}"
-    name = f"/{prefix}_{pid_x}_{seq_x}_{rand_x}"
-    if len(name) > 30:
-        # Keep strictly under macOS PSHMNAMLEN (31 bytes including null terminator)
-        # while retaining hex PID prefix for orphan sweep and random entropy suffix.
-        name = f"/{prefix}_{pid_x[-4:]}_{seq_x}_{rand_x}"
-    return name[:30]
+    # Keep strictly <= 30 chars on POSIX to satisfy both macOS PSHMNAMLEN
+    # (31 bytes incl. NUL) and C++ strata::vision_shm::is_valid_shm_name() on
+    # Linux/macOS without ever truncating pid_x (which broke Linux orphan sweep
+    # PID matching for 6-hex-digit Linux PIDs).
+    base = f"/{prefix}_{pid_x}_{seq_x}"
+    avail = _POSIX_SHM_NAME_MAX - len(base) - 1
+    if avail < _MIN_POSIX_RAND_HEX:
+        # Only reachable after > 2^32 encodes or unusually long custom prefixes:
+        # fold seq_x before trimming rand_x; never truncate pid_x.
+        seq_x = f"{seq & 0xFFFFFFFF:x}"
+        base = f"/{prefix}_{pid_x}_{seq_x}"
+        avail = _POSIX_SHM_NAME_MAX - len(base) - 1
+    if avail > 0:
+        return f"{base}_{rand_x[:avail]}"
+    return base[:_POSIX_SHM_NAME_MAX]
 
 
 if os.name == "nt":
@@ -108,49 +122,109 @@ def _cleanup_all_posix_shm() -> None:
 atexit.register(_cleanup_all_posix_shm)
 
 
-def _sweep_orphan_linux_shm() -> None:
-    if not sys.platform.startswith("linux"):
-        return
-    shm_dir = Path("/dev/shm")
-    if not shm_dir.is_dir():
-        return
+def _read_proc_pids(proc_dir: Path) -> set[int] | None:
     try:
-        entries = list(shm_dir.iterdir())
+        if not proc_dir.is_dir():
+            return None
+        pids: set[int] = set()
+        for entry in proc_dir.iterdir():
+            name = entry.name
+            if name.isdecimal():
+                pids.add(int(name))
+        return pids
     except OSError:
-        return
+        return None
+
+
+def sweep_orphan_linux_shm(shm_dir: Path | str = "/dev/shm", proc_dir: Path | str = "/proc") -> list[str]:
+    """Remove orphaned Linux /dev/shm/sv_* segments whose owning process is dead.
+
+    Must be called explicitly at server/vision startup rather than on module import.
+    Guards against legacy 4-hex-digit truncated PIDs from older versions by checking
+    /proc for any live PID sharing the same low 16 bits.
+    """
+    removed: list[str] = []
+    if not sys.platform.startswith("linux"):
+        return removed
+    shm_path = Path(shm_dir)
+    if not shm_path.is_dir():
+        return removed
+    try:
+        entries = list(shm_path.iterdir())
+    except OSError:
+        return removed
+    with _LIVE_LOCK:
+        live_names = set(_LIVE_POSIX_SHM)
+    my_pid = os.getpid()
+    proc_pids: set[int] | None = None
+    proc_scanned = False
     for p in entries:
         fn = p.name
-        if not (fn.startswith("sv_") or fn.startswith("sv_in_")):
+        if not fn.startswith("sv_"):
+            continue
+        if f"/{fn}" in live_names:
             continue
         parts = fn.split("_")
-        # sv_<pid_hex>_<seq_hex> or sv_in_<pid_hex>_<seq_hex>
-        pid_part = parts[2] if fn.startswith("sv_in_") and len(parts) >= 4 else (parts[1] if len(parts) >= 3 else "")
-        if not pid_part:
+        # sv_<pid_hex>_<seq_hex>[_<rand>] or sv_in_<pid_hex>_<seq_hex>[_<rand>]
+        if fn.startswith("sv_in_"):
+            pid_part = parts[2] if len(parts) >= 4 else ""
+        else:
+            pid_part = parts[1] if len(parts) >= 3 else ""
+        if not pid_part or any(c not in _HEX_CHARS for c in pid_part):
             continue
         try:
             pid = int(pid_part, 16)
         except ValueError:
             continue
-        if pid == os.getpid():
+        if pid <= 0 or pid == my_pid:
             continue
+        if len(pid_part) == 4:
+            # Older versions truncated >4-hex Linux PIDs via pid_x[-4:].
+            # Skip unlinking if any live PID shares these low 16 bits or /proc is unreadable.
+            if not proc_scanned:
+                proc_pids = _read_proc_pids(Path(proc_dir))
+                proc_scanned = True
+            if proc_pids is None or any((lp & 0xFFFF) == pid for lp in proc_pids):
+                continue
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
             try:
                 p.unlink(missing_ok=True)
+                removed.append(fn)
             except OSError:
                 pass
         except PermissionError:
             pass
         except OSError:
             pass
+    return removed
 
 
-_sweep_orphan_linux_shm()
+_sweep_orphan_linux_shm = sweep_orphan_linux_shm
 
 
 def shm_available() -> bool:
     return os.name == "nt" or _posix_lib is not None
+
+
+def shm_exists(name: str) -> bool:
+    """Return True if the named shared-memory segment can currently be opened read-only."""
+    if not name:
+        return False
+    if os.name == "nt":
+        h = _OpenFileMappingW(_FILE_MAP_READ, False, name)
+        if not h:
+            return False
+        _CloseHandle(h)
+        return True
+    if _posix_lib is None:
+        return False
+    fd = _posix_lib.shm_open(name.encode("utf-8"), os.O_RDONLY)
+    if fd < 0:
+        return False
+    os.close(fd)
+    return True
 
 
 class VisionShmIn:
@@ -197,6 +271,13 @@ class VisionShmIn:
                 raise
             finally:
                 os.close(fd)
+
+    def is_alive(self) -> bool:
+        if self._closed:
+            return False
+        if os.name == "nt":
+            return self._handle is not None and self._ptr is not None
+        return shm_exists(self.name)
 
     def write(self, data: bytes) -> None:
         if self._closed:
@@ -245,6 +326,7 @@ class VisionShmEntry:
         self.nbytes = nbytes
         self.key16 = key16
         self.tokens = tokens
+        self.meta: tuple[int, int, int] | None = None
         self.refcount = 0
         self.evicted = False
         self._closed = False
@@ -267,6 +349,14 @@ class VisionShmEntry:
             os.close(fd)
             with _LIVE_LOCK:
                 _LIVE_POSIX_SHM.add(name)
+
+    def is_alive(self) -> bool:
+        with self._lock:
+            if self._closed or self.evicted:
+                return False
+            if os.name == "nt":
+                return self._handle is not None
+        return shm_exists(self.name)
 
     def retain(self) -> None:
         with self._lock:
@@ -308,6 +398,37 @@ class VisionShmEntry:
                 _LIVE_POSIX_SHM.discard(self.name)
             _posix_unlink(self.name)
 
+    def read_header(self) -> bytes:
+        want = min(20, int(self.nbytes))
+        if want <= 0:
+            return b""
+        with self._lock:
+            if self._closed:
+                raise RuntimeError(f"VisionShmEntry {self.name} already closed")
+            handle = self._handle
+        if os.name == "nt":
+            ptr = _MapViewOfFile(handle, _FILE_MAP_READ, 0, 0, want)
+            if not ptr:
+                err = ctypes.get_last_error()
+                raise OSError(f"MapViewOfFile({self.name}) failed ({err})")
+            try:
+                return ctypes.string_at(ptr, want)
+            finally:
+                _UnmapViewOfFile(ptr)
+        else:
+            fd = _posix_lib.shm_open(self.name.encode("utf-8"), os.O_RDONLY)
+            if fd < 0:
+                err = ctypes.get_errno()
+                raise OSError(err, os.strerror(err), self.name)
+            try:
+                mm = mmap.mmap(fd, want, mmap.MAP_SHARED, mmap.PROT_READ)
+            finally:
+                os.close(fd)
+            try:
+                return mm[:want]
+            finally:
+                mm.close()
+
     def read_bytes(self) -> bytes:
         with self._lock:
             if self._closed:
@@ -343,15 +464,70 @@ class VisionShmEntry:
             pass
 
 
+_SVE1_MAGIC = 0x31455653
+
+
+def read_sve1_single_header(obj) -> tuple[int, int, int] | None:
+    """Read `(n, nx, ny)` from a single-record SVE1 VisionShmEntry or `.sve` file (20-byte header only).
+
+    Returns None for unreadable, malformed, or multi-record sliced embeddings.
+    """
+    try:
+        if isinstance(obj, VisionShmEntry):
+            if obj.meta is not None:
+                return obj.meta
+            total_bytes = int(obj.nbytes)
+            if total_bytes < 20:
+                return None
+            hdr = obj.read_header()
+        else:
+            p = Path(obj)
+            total_bytes = p.stat().st_size
+            if total_bytes < 20:
+                return None
+            with open(p, "rb") as f:
+                hdr = f.read(20)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if len(hdr) != 20:
+        return None
+    magic, n, nx, ny, n_embd = struct.unpack("<5i", hdr)
+    if (magic != _SVE1_MAGIC or n < 1 or nx < 1 or ny < 1 or nx * ny != n or n_embd < 1
+            or 20 + n * n_embd * 4 != total_bytes):
+        return None
+    return (int(n), int(nx), int(ny))
+
+
+class VisionMetaRef:
+    """Metadata-only reference to a KV-cached image (zero embeddings transfer or GPU encoding)."""
+
+    def __init__(self, key16: str, tokens: int, nx: int, ny: int = 0):
+        self.key16 = str(key16)
+        self.tokens = int(tokens)
+        self.nx = int(nx)
+        self.ny = int(ny) if ny > 0 else (self.tokens // self.nx if self.nx > 0 else 0)
+
+    def segment_spec(self) -> str:
+        return f"meta:{self.tokens}:{self.nx}"
+
+
 class VisionShmRef:
     """Per-request retained view of one or more VisionShmEntry objects passed to GENI/BGENI."""
 
     def __init__(self, entries: list[VisionShmEntry]):
-        self.entries = list(entries)
+        self.entries: list[VisionShmEntry] = []
         self._lock = threading.Lock()
         self._released = False
-        for e in self.entries:
-            e.retain()
+        try:
+            for e in entries:
+                e.retain()
+                self.entries.append(e)
+        except BaseException:
+            for e in self.entries:
+                e.release()
+            self.entries.clear()
+            self._released = True
+            raise
         self.spec = "shm:" + ",".join(f"{e.name}:{e.nbytes}" for e in self.entries)
 
     def __str__(self) -> str:
@@ -365,9 +541,75 @@ class VisionShmRef:
             if self._released:
                 return
             self._released = True
-            entries = self.entries
+            entries = list(self.entries)
+            self.entries.clear()
         for e in entries:
             e.release()
+
+    def __del__(self):
+        try:
+            self.release()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+class VisionMixedRef:
+    """Per-request embeddings spec combining meta:<n>:<nx>, SHM segments, and/or file:<encoded_path> segments."""
+
+    def __init__(self, items: list, temp_files: list[Path] | None = None):
+        self.items = list(items)
+        self.shm_entries: list[VisionShmEntry] = []
+        self.temp_files: list[Path] = list(temp_files or [])
+        self._lock = threading.Lock()
+        self._released = False
+        segs: list[str] = []
+        try:
+            for it in self.items:
+                if isinstance(it, VisionMetaRef):
+                    segs.append(it.segment_spec())
+                elif isinstance(it, VisionShmEntry):
+                    it.retain()
+                    self.shm_entries.append(it)
+                    segs.append(f"{it.name}:{it.nbytes}")
+                else:
+                    p = Path(it)
+                    segs.append("file:" + urllib.parse.quote(str(p), safe="/\\.-_~"))
+        except BaseException:
+            for e in self.shm_entries:
+                e.release()
+            self.shm_entries.clear()
+            for p in self.temp_files:
+                try:
+                    Path(p).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self.temp_files.clear()
+            self._released = True
+            raise
+        self.spec = "mix:" + ",".join(segs)
+
+    def __str__(self) -> str:
+        return self.spec
+
+    def __repr__(self) -> str:
+        return f"VisionMixedRef({self.spec!r})"
+
+    def release(self) -> None:
+        with self._lock:
+            if self._released:
+                return
+            self._released = True
+            entries = list(self.shm_entries)
+            temps = list(self.temp_files)
+            self.shm_entries.clear()
+            self.temp_files.clear()
+        for e in entries:
+            e.release()
+        for p in temps:
+            try:
+                Path(p).unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def __del__(self):
         try:

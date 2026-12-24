@@ -247,17 +247,18 @@ bool qsa_mpp_ready() {
         const std::string& src = qsa_mpp_source();
         if (src.empty()) return false;
         std::string err;
-        return gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_score_mpp_32x64", err) != nullptr &&
-               gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_score_mpp_16x32", err) != nullptr &&
-               gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_score_mpp_32x64_f16", err) != nullptr &&
-               gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_score_mpp_16x32_f16", err) != nullptr &&
-               gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_pack_k", err) != nullptr &&
-               gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_pack_k_f16", err) != nullptr &&
-               gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_score_mpp_64x64_f16k", err) != nullptr &&
-               gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_pack_q", err) != nullptr &&
-               gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_attend_union_split_mpp_q8", err) != nullptr &&
-               gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_attend_union_split_mpp_f16", err) != nullptr &&
-               gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_attend_union_split_mpp_nvfp4", err) != nullptr;
+        return strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_score_mpp_32x64", err) != nullptr &&
+               strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_score_mpp_16x32", err) != nullptr &&
+               strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_score_mpp_32x64_f16", err) != nullptr &&
+               strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_score_mpp_16x32_f16", err) != nullptr &&
+               strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_pack_k", err) != nullptr &&
+               strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_pack_k_f16", err) != nullptr &&
+               strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_score_mpp_64x64_f16k", err) != nullptr &&
+               strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_pack_q", err) != nullptr &&
+               strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_attend_union_split_mpp_q8", err) != nullptr &&
+               strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_attend_union_split_mpp_f16", err) != nullptr &&
+               strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_attend_union_split_mpp_nvfp4", err) != nullptr &&
+               strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_attend_union_split_mpp_nvfp4_cow", err) != nullptr;
     }();
     return ok;
 }
@@ -598,7 +599,7 @@ QsaTopkDpScratch& qsa_topk_dp_scratch() {
 uint32_t qwen4_pipe_max_threads(const char* name) noexcept {
     try {
         std::string err;
-        auto* p = gpu::metal::pipeline("poly_qwen4", qwen4_source().c_str(), name, err);
+        auto* p = strata::poly::metal_detail::pipeline("poly_qwen4", qwen4_source().c_str(), name, err);
         return p ? gpu::metal::max_threads(p) : 0u;
     } catch (...) {
         return 0u;
@@ -632,13 +633,26 @@ const QsaTopkDpCaps& qsa_topk_dp_caps() noexcept {
     return caps;
 }
 
+struct QsaScoreSimtRCaps {
+    bool r2_ready = false;
+};
+
+const QsaScoreSimtRCaps& qsa_score_simt_r_caps() noexcept {
+    static const QsaScoreSimtRCaps caps = [] {
+        QsaScoreSimtRCaps c{};
+        c.r2_ready = qwen4_pipe_max_threads("q4_qsa_score_f16_r2") >= 256u;
+        return c;
+    }();
+    return caps;
+}
+
 bool qsa_dec_u16_score_ready() noexcept {
     static const bool ok = [] {
         try {
             const std::string& src = qsa_mpp_source();
             if (src.empty()) return false;
             std::string err;
-            auto* p = gpu::metal::pipeline("poly_qsa_mpp", src.c_str(),
+            auto* p = strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(),
                                            "q4_qsa_score_mpp_dec_devk_sqall_u16_16x64", err);
             return p != nullptr && gpu::metal::max_threads(p) >= 128u;
         } catch (...) {
@@ -694,36 +708,41 @@ std::atomic<int> g_qsa_score_v4_override{-1};
 bool qsa_topk_part_release_enabled_impl() noexcept {
     const int ov = g_qsa_topk_part_release_override.load(std::memory_order_acquire);
     if (__builtin_expect(ov >= 0, 0)) return ov != 0;
-    static const bool on = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_TOPK_PART_RELEASE") == 1;
-    return on;
+    const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_TOPK_PART_RELEASE");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().qsa_topk_part_release;
 }
 
 bool qsa_prefill_v3_enabled() noexcept {
     const int ov = g_qsa_prefill_v3_override.load(std::memory_order_acquire);
     if (__builtin_expect(ov >= 0, 0)) return ov != 0;
-    static const bool on = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_PREFILL_V3") == 1;
-    return on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_PREFILL_V3");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().qsa_prefill_v3;
 }
 
 bool qsa_prefill_v3_fast_enabled() noexcept {
     const int ov = g_qsa_prefill_v3_fast_override.load(std::memory_order_acquire);
     if (__builtin_expect(ov >= 0, 0)) return ov != 0;
-    static const bool on = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_PREFILL_V3_FAST") == 1;
-    return on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_PREFILL_V3_FAST");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().qsa_prefill_v3_fast;
 }
 
 bool qsa_score_v3_enabled_impl() noexcept {
     const int ov = g_qsa_score_v3_override.load(std::memory_order_acquire);
     if (__builtin_expect(ov >= 0, 0)) return ov != 0;
-    static const bool on = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_SCORE_V3") == 1;
-    return on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_SCORE_V3");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().qsa_score_v3;
 }
 
 bool qsa_score_v4_enabled_impl() noexcept {
     const int ov = g_qsa_score_v4_override.load(std::memory_order_acquire);
     if (__builtin_expect(ov >= 0, 0)) return ov != 0;
-    static const bool on = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_SCORE_V4") == 1;
-    return on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_SCORE_V4");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().qsa_score_v4;
 }
 
 bool qsa_mpp_v3_ready() {
@@ -731,9 +750,9 @@ bool qsa_mpp_v3_ready() {
         const std::string& src = qsa_mpp_source();
         if (src.empty()) return false;
         std::string err;
-        auto* p_pack = gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_pack_q", err);
-        auto* p_q8   = gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_attend_batch_v3_mpp_q8_8", err);
-        auto* p_f16  = gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_attend_batch_v3_mpp_f16_8", err);
+        auto* p_pack = strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_pack_q", err);
+        auto* p_q8   = strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_attend_batch_v3_mpp_q8_8", err);
+        auto* p_f16  = strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_attend_batch_v3_mpp_f16_8", err);
         return p_pack != nullptr && p_q8 != nullptr && p_f16 != nullptr &&
                gpu::metal::max_threads(p_pack) >= 256u &&
                gpu::metal::max_threads(p_q8) >= 256u &&
@@ -747,8 +766,34 @@ bool qsa_mpp_v3_fast_ready() {
         const std::string& src = qsa_mpp_source();
         if (src.empty()) return false;
         std::string err;
-        auto* p_nopfx = gpu::metal::pipeline("poly_qsa_mpp", src.c_str(),
+        auto* p_nopfx = strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(),
                                              "q4_qsa_attend_batch_v3_mpp_q8_8_nopfx", err);
+        return p_nopfx != nullptr && gpu::metal::max_threads(p_nopfx) >= 256u;
+    }();
+    return ok;
+}
+
+bool qsa_mpp_v3_nvfp4_ready() {
+    static const bool ok = [] {
+        const std::string& src = qsa_mpp_source();
+        if (src.empty()) return false;
+        std::string err;
+        auto* p_pack = strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_pack_q", err);
+        auto* p_nv4  = strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_attend_batch_v3_mpp_nvfp4_8", err);
+        return p_pack != nullptr && p_nv4 != nullptr &&
+               gpu::metal::max_threads(p_pack) >= 256u &&
+               gpu::metal::max_threads(p_nv4) >= 256u;
+    }();
+    return ok;
+}
+
+bool qsa_mpp_v3_nvfp4_fast_ready() {
+    static const bool ok = [] {
+        const std::string& src = qsa_mpp_source();
+        if (src.empty()) return false;
+        std::string err;
+        auto* p_nopfx = strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(),
+                                             "q4_qsa_attend_batch_v3_mpp_nvfp4_8_nopfx", err);
         return p_nopfx != nullptr && gpu::metal::max_threads(p_nopfx) >= 256u;
     }();
     return ok;
@@ -759,7 +804,7 @@ bool qsa_pack_idx_q_ready() {
         const std::string& src = qsa_mpp_source();
         if (src.empty()) return false;
         std::string err;
-        auto* p = gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_pack_idx_q", err);
+        auto* p = strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_pack_idx_q", err);
         return p != nullptr && gpu::metal::max_threads(p) >= 256u;
     }();
     return ok;
@@ -804,7 +849,7 @@ bool qsa_score_v3_slot_ready(QsaScoreV3Slot slot) {
     bool ok = false;
     if (!src.empty()) {
         std::string err;
-        auto* p = gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), kQsaScoreV3KernelNames[idx], err);
+        auto* p = strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(), kQsaScoreV3KernelNames[idx], err);
         ok = (p != nullptr && gpu::metal::max_threads(p) >= 128u);
     }
     cache[idx].v.store(ok ? 1 : 0, std::memory_order_release);
@@ -830,8 +875,8 @@ bool qsa_score_v3_u16_ready_for(bool f16_idx) {
 bool qsa_topk_v3_u16_ready() {
     static const bool ok = [] {
         std::string err;
-        auto* p4 = gpu::metal::pipeline("poly_qwen4", qwen4_source().c_str(), "q4_qsa_topk_u16_small_4", err);
-        auto* p2 = gpu::metal::pipeline("poly_qwen4", qwen4_source().c_str(), "q4_qsa_topk_u16_2pass", err);
+        auto* p4 = strata::poly::metal_detail::pipeline("poly_qwen4", qwen4_source().c_str(), "q4_qsa_topk_u16_small_4", err);
+        auto* p2 = strata::poly::metal_detail::pipeline("poly_qwen4", qwen4_source().c_str(), "q4_qsa_topk_u16_2pass", err);
         return p4 != nullptr && p2 != nullptr &&
                gpu::metal::max_threads(p4) >= 256u &&
                gpu::metal::max_threads(p2) >= 256u;
@@ -839,15 +884,20 @@ bool qsa_topk_v3_u16_ready() {
     return ok;
 }
 
+std::atomic<bool> g_qsa_nvfp4_tc{true};
+
 void prewarm_qsa_mpp_impl() {
     if (gpu::metal::optimize() && qsa_mpp_enabled()) (void) qsa_mpp_ready();
     q4_qsa_a10_warm_pipelines();
     if (q4_metal_qsa_decode_u16_enabled()) (void) qsa_decode_u16_ready();
     if (gpu::metal::optimize() && metal_detail::mm_backend() == metal_detail::MmBackend::Metal4Mpp &&
         qsa_prefill_v3_enabled()) {
+        const bool want_nvfp4 = g_qsa_nvfp4_tc.load(std::memory_order_relaxed) && qsa_mpp_enabled();
         (void) qsa_mpp_v3_ready();
+        if (want_nvfp4) (void) qsa_mpp_v3_nvfp4_ready();
         if (qsa_prefill_v3_fast_enabled()) {
             (void) qsa_mpp_v3_fast_ready();
+            if (want_nvfp4) (void) qsa_mpp_v3_nvfp4_fast_ready();
         }
     }
     if (gpu::metal::optimize() && metal_detail::mm_backend() == metal_detail::MmBackend::Metal4Mpp &&
@@ -885,9 +935,9 @@ bool gr_mpp_ready() {
         const std::string& src = gr_mpp_source();
         if (src.empty()) return false;
         std::string err;
-        return gpu::metal::pipeline("poly_gr_mpp", src.c_str(), "q4_gr_pack_lo", err) != nullptr &&
-               gpu::metal::pipeline("poly_gr_mpp", src.c_str(), "q4_gr_up_mean_mpp_f16", err) != nullptr &&
-               gpu::metal::pipeline("poly_gr_mpp", src.c_str(), "q4_gr_up_mean_mpp_bf16", err) != nullptr;
+        return strata::poly::metal_detail::pipeline("poly_gr_mpp", src.c_str(), "q4_gr_pack_lo", err) != nullptr &&
+               strata::poly::metal_detail::pipeline("poly_gr_mpp", src.c_str(), "q4_gr_up_mean_mpp_f16", err) != nullptr &&
+               strata::poly::metal_detail::pipeline("poly_gr_mpp", src.c_str(), "q4_gr_up_mean_mpp_bf16", err) != nullptr;
     }();
     return ok;
 }
@@ -964,12 +1014,30 @@ void pack_commit_path(const Q4CommitPath* path, uint64_t& lo, uint64_t& hi) {
     for (int i = 0; i < 8; ++i) hi |= uint64_t(uint8_t(path->idx[8 + i])) << (i * 8);
 }
 
-std::atomic<bool> g_qsa_nvfp4_tc{true};
+inline void append_unique_ref(const void** refs, gpu::metal::Access* modes, size_t* sizes, size_t& nr,
+                              const void* ptr, gpu::metal::Access mode, size_t bytes) noexcept {
+    if (!ptr) return;
+    for (size_t i = 0; i < nr; ++i) {
+        if (refs[i] == ptr) {
+            if (modes[i] != mode) modes[i] = gpu::metal::Access::RW;
+            if (sizes[i] == 0ULL || bytes == 0ULL) sizes[i] = 0ULL;
+            else if (bytes > sizes[i]) sizes[i] = bytes;
+            return;
+        }
+    }
+    refs[nr] = ptr;
+    modes[nr] = mode;
+    sizes[nr] = bytes;
+    ++nr;
+}
 
 void q4_kv_store_nvfp4_impl(const float* k, const float* v, uint8_t* k_nvfp4, uint8_t* v_nvfp4,
                             int n_kv, int head_dim, int64_t pos, const long long* at, int rows, int ring,
-                            void* stream) {
+                            void* stream, int64_t prefix_len) {
     if (rows <= 0) return;
+    if (prefix_len < 0 || prefix_len > INT_MAX)
+        throw std::invalid_argument("q4_kv_store_nvfp4: invalid prefix_len");
+    if (prefix_len > 0 && !at && pos + int64_t(rows) <= prefix_len) return;
     if (n_kv <= 0 || head_dim <= 0 || head_dim > 1024 || (head_dim % kKvNvfp4Group) != 0 || !k || !k_nvfp4)
         throw std::invalid_argument("q4_kv_store_nvfp4: invalid geometry or null K buffers");
     int row_off = 0;
@@ -990,6 +1058,7 @@ void q4_kv_store_nvfp4_impl(const float* k, const float* v, uint8_t* k_nvfp4, ui
     a.p[3] = (planes == 2u) ? v_nvfp4 : nullptr;
     a.p[4] = at;
     a.pos = pos;
+    a.pfx_len = int32_t(prefix_len);
     a.n[0] = n_kv;
     a.n[1] = head_dim;
     a.n[2] = row_off;
@@ -1005,14 +1074,14 @@ void q4_kv_store_nvfp4_impl(const float* k, const float* v, uint8_t* k_nvfp4, ui
     gpu::metal::Access modes[5]{};
     size_t sizes[5]{};
     size_t nr = 0;
-    refs[nr] = k;       modes[nr] = gpu::metal::Access::R; sizes[nr++] = in_plane_b;
-    refs[nr] = k_nvfp4; modes[nr] = gpu::metal::Access::W; sizes[nr++] = 0ULL;
+    append_unique_ref(refs, modes, sizes, nr, k, gpu::metal::Access::R, in_plane_b);
+    append_unique_ref(refs, modes, sizes, nr, k_nvfp4, gpu::metal::Access::W, 0ULL);
     if (planes == 2u) {
-        refs[nr] = v;       modes[nr] = gpu::metal::Access::R; sizes[nr++] = in_plane_b;
-        refs[nr] = v_nvfp4; modes[nr] = gpu::metal::Access::W; sizes[nr++] = 0ULL;
+        append_unique_ref(refs, modes, sizes, nr, v, gpu::metal::Access::R, in_plane_b);
+        append_unique_ref(refs, modes, sizes, nr, v_nvfp4, gpu::metal::Access::W, 0ULL);
     }
     if (at != nullptr) {
-        refs[nr] = at;      modes[nr] = gpu::metal::Access::R; sizes[nr++] = 8ULL;
+        append_unique_ref(refs, modes, sizes, nr, at, gpu::metal::Access::R, 8ULL);
     }
     run("q4_kv_store_nvfp4_kernel", a, stream, {uint32_t(rows), uint32_t(n_kv), planes}, bdim,
         {refs, nr, true, nullptr, modes, sizes});
@@ -1795,6 +1864,17 @@ void q4_qsa_score_impl(const float* idx_q, const void* idx_pool, bool pool_f16, 
             }
             return;
         }
+        if (pool_f16 && idx_dim == 128 && idx_heads == 4 && rows == 2 &&
+            max_blocks >= 512 && aligned16 && q4_metal_qsa_score_simt_r_enabled() &&
+            qsa_score_simt_r_caps().r2_ready) {
+            const int bpw = (max_blocks >= 8192) ? 8 : 4;
+            a.n[6] = bpw;
+            push_score_hint(k_elem_b * uint64_t(max_blocks) * uint64_t(idx_dim));
+            run("q4_qsa_score_f16_r2", a, stream,
+                {grid_div(size_t(max_blocks), size_t(8 * bpw)), 1, 1}, 256,
+                {refs, n_refs, true, nullptr, modes, sizes});
+            return;
+        }
         push_score_hint(k_elem_b * uint64_t(max_blocks) * uint64_t(idx_dim));
         run(pool_f16 ? "q4_qsa_score_batch_mma_f16" : "q4_qsa_score_batch_mma", a, stream,
             {grid_div(size_t(max_blocks), 32), grid_div(size_t(rows), 16), 1}, 128,
@@ -2495,29 +2575,46 @@ void q4_qsa_attend_nvfp4_tc(bool on) {
 }
 
 void q4_kv_store_nvfp4(const float* k, const float* v, uint8_t* k_nvfp4, uint8_t* v_nvfp4,
-                       int n_kv, int head_dim, int64_t pos, int rows, void* stream, int ring) {
-    q4_kv_store_nvfp4_impl(k, v, k_nvfp4, v_nvfp4, n_kv, head_dim, pos, nullptr, rows, ring, stream);
+                       int n_kv, int head_dim, int64_t pos, int rows, void* stream, int ring,
+                       int64_t prefix_len) {
+    q4_kv_store_nvfp4_impl(k, v, k_nvfp4, v_nvfp4, n_kv, head_dim, pos, nullptr, rows, ring, stream, prefix_len);
 }
 
 void q4_kv_store_nvfp4_at(const float* k, const float* v, uint8_t* k_nvfp4, uint8_t* v_nvfp4,
-                          int n_kv, int head_dim, const long long* at, int rows, int ring, void* stream) {
+                          int n_kv, int head_dim, const long long* at, int rows, int ring, void* stream,
+                          int64_t prefix_len) {
     if (rows <= 0) return;
     if (!at) throw std::invalid_argument("q4_kv_store_nvfp4_at: null at");
-    q4_kv_store_nvfp4_impl(k, v, k_nvfp4, v_nvfp4, n_kv, head_dim, 0, at, rows, ring, stream);
+    q4_kv_store_nvfp4_impl(k, v, k_nvfp4, v_nvfp4, n_kv, head_dim, 0, at, rows, ring, stream, prefix_len);
 }
 
 void q4_qsa_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
                          const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                          float* out, float* part_buf, size_t part_floats,
-                         int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream) {
+                         int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
+                         const QsaKv2Seg* pfx) {
     if (rows <= 0) return;
     if (!q || !out || !sel_count || sel_cap < 0 || (sel_cap > 0 && !sel_ids))
         throw std::invalid_argument("q4_qsa_attend_nvfp4: null pointer or negative sel_cap");
     if (n_kv <= 0 || n_head <= 0 || (n_head % n_kv) != 0)
         throw std::invalid_argument("q4_qsa_attend_nvfp4: unsupported head geometry");
     const int G = n_head / n_kv;
-    if (dim <= 0 || dim > 256 || (dim % kKvNvfp4Group) != 0 || G < 1 || G > 16 || !k_nvfp4 || !v_nvfp4)
-        throw std::invalid_argument("q4_qsa_attend_nvfp4: unsupported head geometry or null NVFP4 pools");
+    const bool has_cow = (pfx != nullptr && pfx->pfx_len > 0);
+    if (dim <= 0 || dim > 256 || (dim % kKvNvfp4Group) != 0 || G < 1 || G > 16)
+        throw std::invalid_argument("q4_qsa_attend_nvfp4: unsupported head geometry");
+    if (has_cow) {
+        if (!pfx->k_nvfp4 || !pfx->v_nvfp4)
+            throw std::invalid_argument("q4_qsa_attend_nvfp4: null NVFP4 prefix pools");
+    } else if (!k_nvfp4 || !v_nvfp4) {
+        throw std::invalid_argument("q4_qsa_attend_nvfp4: null NVFP4 pools");
+    }
+
+    if (!has_cow && (metal_qsa_a10_fast_enabled() || (rows <= 16 && metal_qsa_nvfp4_fast_enabled())) &&
+        q4_qsa_a10_attend_nvfp4_try(q, k_nvfp4, v_nvfp4, sel_ids, sel_cap, sel_count,
+                                    nullptr, nullptr, out, nullptr, part_buf, part_floats,
+                                    dim, n_head, n_kv, rows, scale, ring, stream)) {
+        return;
+    }
 
     const int n_chunks = (sel_cap + kQsaChunk - 1) / kQsaChunk;
     const size_t acc_floats = size_t(rows) * size_t(n_head) * size_t(n_chunks) * size_t(dim);
@@ -2530,6 +2627,9 @@ void q4_qsa_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* 
     a.p[2] = v_nvfp4;
     a.p[7] = sel_ids;
     a.p[8] = sel_count;
+    a.pfx_p[0] = has_cow ? pfx->k_nvfp4 : nullptr;
+    a.pfx_p[2] = has_cow ? pfx->v_nvfp4 : nullptr;
+    a.pfx_len = has_cow ? pfx->pfx_len : 0;
     a.n[0] = sel_cap;
     a.n[1] = n_chunks;
     a.n[2] = dim;
@@ -2542,6 +2642,7 @@ void q4_qsa_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* 
     const size_t q_b = 4ULL * size_t(rows) * size_t(n_head) * size_t(dim);
     const size_t ids_b = 4ULL * size_t(rows) * size_t(std::max(sel_cap, 0));
     const size_t cnt_b = 4ULL * size_t(rows);
+    const size_t pfx_b = has_cow ? size_t(pfx->pfx_len) * kv_nvfp4_bytes_per_row(n_kv, dim) : 0ULL;
 
     auto push_pack_hint = [&](size_t qh_b) {
         if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
@@ -2587,18 +2688,28 @@ void q4_qsa_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* 
                                 {rp, 2u, true, nullptr, mp, sp});
 
                     push_attn_hint();
-                    const void* r1[9] = {q, k_nvfp4, v_nvfp4, sel_ids, sel_count, part_acc, part_m, part_l, qh};
-                    const gpu::metal::Access m1[9] = {
-                        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
-                        gpu::metal::Access::R, gpu::metal::Access::R,
-                        gpu::metal::Access::W, gpu::metal::Access::W, gpu::metal::Access::W,
-                        gpu::metal::Access::R
-                    };
-                    const size_t s1[9] = {q_b, 0ULL, 0ULL, ids_b, cnt_b,
-                                          4ULL * acc_s, 4ULL * ml_s, 4ULL * ml_s, qh_b};
-                    run_qsa_mpp("q4_qsa_attend_union_split_mpp_nvfp4", a, stream,
+                    const void* r1[11]{};
+                    gpu::metal::Access m1[11]{};
+                    size_t s1[11]{};
+                    size_t nr1 = 0;
+                    append_unique_ref(r1, m1, s1, nr1, q, gpu::metal::Access::R, q_b);
+                    append_unique_ref(r1, m1, s1, nr1, k_nvfp4, gpu::metal::Access::R, 0ULL);
+                    append_unique_ref(r1, m1, s1, nr1, v_nvfp4, gpu::metal::Access::R, 0ULL);
+                    if (has_cow) {
+                        append_unique_ref(r1, m1, s1, nr1, pfx->k_nvfp4, gpu::metal::Access::R, pfx_b);
+                        append_unique_ref(r1, m1, s1, nr1, pfx->v_nvfp4, gpu::metal::Access::R, pfx_b);
+                    }
+                    append_unique_ref(r1, m1, s1, nr1, sel_ids, gpu::metal::Access::R, ids_b);
+                    append_unique_ref(r1, m1, s1, nr1, sel_count, gpu::metal::Access::R, cnt_b);
+                    append_unique_ref(r1, m1, s1, nr1, part_acc, gpu::metal::Access::W, 4ULL * acc_s);
+                    append_unique_ref(r1, m1, s1, nr1, part_m, gpu::metal::Access::W, 4ULL * ml_s);
+                    append_unique_ref(r1, m1, s1, nr1, part_l, gpu::metal::Access::W, 4ULL * ml_s);
+                    append_unique_ref(r1, m1, s1, nr1, qh, gpu::metal::Access::R, qh_b);
+                    run_qsa_mpp(has_cow ? "q4_qsa_attend_union_split_mpp_nvfp4_cow"
+                                        : "q4_qsa_attend_union_split_mpp_nvfp4",
+                                a, stream,
                                 {uint32_t(n_kv), grid_div(size_t(rows), 4), uint32_t(n_splits)}, 256,
-                                {r1, 9u, true, nullptr, m1, s1});
+                                {r1, nr1, true, nullptr, m1, s1});
 
                     const void* r2[4] = {part_acc, part_m, part_l, out};
                     const gpu::metal::Access m2[4] = {gpu::metal::Access::R, gpu::metal::Access::R,
@@ -2620,16 +2731,27 @@ void q4_qsa_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* 
             a.p[12] = out;
 
             push_attn_hint();
-            const void* r1[8] = {q, k_nvfp4, v_nvfp4, sel_ids, sel_count, part_acc, part_m, part_l};
-            const gpu::metal::Access m1[8] = {
-                gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
-                gpu::metal::Access::R, gpu::metal::Access::R,
-                gpu::metal::Access::W, gpu::metal::Access::W, gpu::metal::Access::W
-            };
-            const size_t s1[8] = {q_b, 0ULL, 0ULL, ids_b, cnt_b, 4ULL * acc_floats, 4ULL * ml_floats, 4ULL * ml_floats};
-            const char* ksplit = (G <= 8) ? "q4_qsa_attend_split_nvfp4_8" : "q4_qsa_attend_split_nvfp4_16";
+            const void* r1[10]{};
+            gpu::metal::Access m1[10]{};
+            size_t s1[10]{};
+            size_t nr1 = 0;
+            append_unique_ref(r1, m1, s1, nr1, q, gpu::metal::Access::R, q_b);
+            append_unique_ref(r1, m1, s1, nr1, k_nvfp4, gpu::metal::Access::R, 0ULL);
+            append_unique_ref(r1, m1, s1, nr1, v_nvfp4, gpu::metal::Access::R, 0ULL);
+            if (has_cow) {
+                append_unique_ref(r1, m1, s1, nr1, pfx->k_nvfp4, gpu::metal::Access::R, pfx_b);
+                append_unique_ref(r1, m1, s1, nr1, pfx->v_nvfp4, gpu::metal::Access::R, pfx_b);
+            }
+            append_unique_ref(r1, m1, s1, nr1, sel_ids, gpu::metal::Access::R, ids_b);
+            append_unique_ref(r1, m1, s1, nr1, sel_count, gpu::metal::Access::R, cnt_b);
+            append_unique_ref(r1, m1, s1, nr1, part_acc, gpu::metal::Access::W, 4ULL * acc_floats);
+            append_unique_ref(r1, m1, s1, nr1, part_m, gpu::metal::Access::W, 4ULL * ml_floats);
+            append_unique_ref(r1, m1, s1, nr1, part_l, gpu::metal::Access::W, 4ULL * ml_floats);
+            const char* ksplit = has_cow
+                ? ((G <= 8) ? "q4_qsa_attend_split_nvfp4_cow_8" : "q4_qsa_attend_split_nvfp4_cow_16")
+                : ((G <= 8) ? "q4_qsa_attend_split_nvfp4_8" : "q4_qsa_attend_split_nvfp4_16");
             run(ksplit, a, stream, {uint32_t(n_chunks), uint32_t(n_kv), uint32_t(rows)}, 256,
-                {r1, 8u, true, nullptr, m1, s1});
+                {r1, nr1, true, nullptr, m1, s1});
 
             const void* r2[4] = {part_acc, part_m, part_l, out};
             const gpu::metal::Access m2[4] = {gpu::metal::Access::R, gpu::metal::Access::R,
@@ -2641,24 +2763,40 @@ void q4_qsa_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* 
         }
     }
 
+    if (!has_cow && rows > 16 && dim == 256 && G <= 8 && gpu::metal::optimize() &&
+        g_qsa_nvfp4_tc.load(std::memory_order_relaxed) && qsa_mpp_enabled() &&
+        qsa_prefill_v3_enabled() && metal_detail::mm_backend() == metal_detail::MmBackend::Metal4Mpp &&
+        metal_detail::q4_qsa_attend_v3_nvfp4_raw(q, k_nvfp4, v_nvfp4, sel_ids, sel_cap, sel_count,
+                                                 out, part_buf, part_floats, dim, n_head, n_kv, rows,
+                                                 scale, ring, stream)) {
+        return;
+    }
+
     push_attn_hint();
     a.p[9] = out;
-    const void* r[6]{};
-    gpu::metal::Access m[6]{};
-    size_t s[6]{};
+    const void* r[8]{};
+    gpu::metal::Access m[8]{};
+    size_t s[8]{};
     size_t nr = 0;
-    r[nr] = q;         m[nr] = gpu::metal::Access::R; s[nr++] = q_b;
-    r[nr] = k_nvfp4;   m[nr] = gpu::metal::Access::R; s[nr++] = 0ULL;
-    r[nr] = v_nvfp4;   m[nr] = gpu::metal::Access::R; s[nr++] = 0ULL;
-    if (sel_ids != nullptr && sel_cap > 0) {
-        r[nr] = sel_ids; m[nr] = gpu::metal::Access::R; s[nr++] = ids_b;
+    append_unique_ref(r, m, s, nr, q, gpu::metal::Access::R, q_b);
+    append_unique_ref(r, m, s, nr, k_nvfp4, gpu::metal::Access::R, 0ULL);
+    append_unique_ref(r, m, s, nr, v_nvfp4, gpu::metal::Access::R, 0ULL);
+    if (has_cow) {
+        append_unique_ref(r, m, s, nr, pfx->k_nvfp4, gpu::metal::Access::R, pfx_b);
+        append_unique_ref(r, m, s, nr, pfx->v_nvfp4, gpu::metal::Access::R, pfx_b);
     }
-    r[nr] = sel_count; m[nr] = gpu::metal::Access::R; s[nr++] = cnt_b;
-    r[nr] = out;       m[nr] = gpu::metal::Access::W; s[nr++] = q_b;
+    if (sel_ids != nullptr && sel_cap > 0) {
+        append_unique_ref(r, m, s, nr, sel_ids, gpu::metal::Access::R, ids_b);
+    }
+    append_unique_ref(r, m, s, nr, sel_count, gpu::metal::Access::R, cnt_b);
+    append_unique_ref(r, m, s, nr, out, gpu::metal::Access::W, q_b);
     const bool use_mma = (dim == 256 && G <= 8 && gpu::metal::optimize() &&
                           g_qsa_nvfp4_tc.load(std::memory_order_relaxed));
-    const char* kbatch = use_mma ? "q4_qsa_attend_batch_mma_nvfp4_8"
-                                 : (G <= 8 ? "q4_qsa_attend_batch_nvfp4_8" : "q4_qsa_attend_batch_nvfp4_16");
+    const char* kbatch = has_cow
+        ? (use_mma ? "q4_qsa_attend_batch_mma_nvfp4_cow_8"
+                   : (G <= 8 ? "q4_qsa_attend_batch_nvfp4_cow_8" : "q4_qsa_attend_batch_nvfp4_cow_16"))
+        : (use_mma ? "q4_qsa_attend_batch_mma_nvfp4_8"
+                   : (G <= 8 ? "q4_qsa_attend_batch_nvfp4_8" : "q4_qsa_attend_batch_nvfp4_16"));
     run(kbatch, a, stream, {uint32_t(n_kv), uint32_t(rows), 1}, use_mma ? 128 : 256,
         {r, nr, true, nullptr, m, s});
 }
@@ -2666,18 +2804,33 @@ void q4_qsa_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* 
 bool q4_qsa_attend_nvfp4_gated_try(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
                                    const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                                    float* out, const float* qg, void* q8, float* part_buf, size_t part_floats,
-                                   int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream) {
+                                   int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
+                                   const QsaKv2Seg* pfx) {
     if (!q4_metal_qsa_merge_gate_q8_enabled() || !gpu::metal::optimize()) return false;
     if (rows < 1 || rows > 16 || sel_cap <= 0 || n_kv <= 0 || n_head <= 0 || (n_head % n_kv) != 0) return false;
     const int G = n_head / n_kv;
     if (dim <= 0 || dim > 256 || (dim % 32) != 0 || G < 1 || G > 16) return false;
-    if (!q || !k_nvfp4 || !v_nvfp4 || !sel_ids || !sel_count || !qg || !q8 || !part_buf) return false;
+    const bool has_cow = (pfx != nullptr && pfx->pfx_len > 0);
+    if (!q || !sel_ids || !sel_count || !qg || !q8 || !part_buf) return false;
+    if (has_cow) {
+        if (!pfx->k_nvfp4 || !pfx->v_nvfp4) return false;
+    } else if (!k_nvfp4 || !v_nvfp4) {
+        return false;
+    }
+
+    if (!has_cow && (metal_qsa_a10_fast_enabled() || metal_qsa_nvfp4_fast_enabled()) &&
+        q4_qsa_a10_attend_nvfp4_try(q, k_nvfp4, v_nvfp4, sel_ids, sel_cap, sel_count,
+                                    qg, nullptr, out, q8, part_buf, part_floats,
+                                    dim, n_head, n_kv, rows, scale, ring, stream)) {
+        return true;
+    }
 
     const size_t q_b = 4ULL * size_t(rows) * size_t(n_head) * size_t(dim);
     const size_t qg_b = 2ULL * q_b;
     const size_t q8_b = q8_bytes(n_head * dim, rows);
     const size_t ids_b = 4ULL * size_t(rows) * size_t(sel_cap);
     const size_t cnt_b = 4ULL * size_t(rows);
+    const size_t pfx_b = has_cow ? size_t(pfx->pfx_len) * kv_nvfp4_bytes_per_row(n_kv, dim) : 0ULL;
 
     auto launch_merge = [&](int chunks, float* part_acc, float* part_m, float* part_l,
                             size_t acc_f, size_t ml_f) {
@@ -2725,6 +2878,9 @@ bool q4_qsa_attend_nvfp4_gated_try(const float* q, const uint8_t* k_nvfp4, const
     a.p[2] = v_nvfp4;
     a.p[7] = sel_ids;
     a.p[8] = sel_count;
+    a.pfx_p[0] = has_cow ? pfx->k_nvfp4 : nullptr;
+    a.pfx_p[2] = has_cow ? pfx->v_nvfp4 : nullptr;
+    a.pfx_len = has_cow ? pfx->pfx_len : 0;
     a.n[0] = sel_cap;
     a.n[1] = n_chunks;
     a.n[2] = dim;
@@ -2770,18 +2926,28 @@ bool q4_qsa_attend_nvfp4_gated_try(const float* q, const uint8_t* k_nvfp4, const
                                                 4ULL * uint64_t(rows) * uint64_t(n_head) * uint64_t(sel_cap) *
                                                     uint64_t(dim)});
                 }
-                const void* r1[9] = {q, k_nvfp4, v_nvfp4, sel_ids, sel_count, part_acc, part_m, part_l, qh};
-                const gpu::metal::Access m1[9] = {
-                    gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
-                    gpu::metal::Access::R, gpu::metal::Access::R,
-                    gpu::metal::Access::W, gpu::metal::Access::W, gpu::metal::Access::W,
-                    gpu::metal::Access::R
-                };
-                const size_t s1[9] = {q_b, 0ULL, 0ULL, ids_b, cnt_b,
-                                      4ULL * acc_s, 4ULL * ml_s, 4ULL * ml_s, qh_b};
-                run_qsa_mpp("q4_qsa_attend_union_split_mpp_nvfp4", a, stream,
+                const void* r1[11]{};
+                gpu::metal::Access m1[11]{};
+                size_t s1[11]{};
+                size_t nr1 = 0;
+                append_unique_ref(r1, m1, s1, nr1, q, gpu::metal::Access::R, q_b);
+                append_unique_ref(r1, m1, s1, nr1, k_nvfp4, gpu::metal::Access::R, 0ULL);
+                append_unique_ref(r1, m1, s1, nr1, v_nvfp4, gpu::metal::Access::R, 0ULL);
+                if (has_cow) {
+                    append_unique_ref(r1, m1, s1, nr1, pfx->k_nvfp4, gpu::metal::Access::R, pfx_b);
+                    append_unique_ref(r1, m1, s1, nr1, pfx->v_nvfp4, gpu::metal::Access::R, pfx_b);
+                }
+                append_unique_ref(r1, m1, s1, nr1, sel_ids, gpu::metal::Access::R, ids_b);
+                append_unique_ref(r1, m1, s1, nr1, sel_count, gpu::metal::Access::R, cnt_b);
+                append_unique_ref(r1, m1, s1, nr1, part_acc, gpu::metal::Access::W, 4ULL * acc_s);
+                append_unique_ref(r1, m1, s1, nr1, part_m, gpu::metal::Access::W, 4ULL * ml_s);
+                append_unique_ref(r1, m1, s1, nr1, part_l, gpu::metal::Access::W, 4ULL * ml_s);
+                append_unique_ref(r1, m1, s1, nr1, qh, gpu::metal::Access::R, qh_b);
+                run_qsa_mpp(has_cow ? "q4_qsa_attend_union_split_mpp_nvfp4_cow"
+                                    : "q4_qsa_attend_union_split_mpp_nvfp4",
+                            a, stream,
                             {uint32_t(n_kv), grid_div(size_t(rows), 4), uint32_t(n_splits)}, 256,
-                            {r1, 9u, true, nullptr, m1, s1});
+                            {r1, nr1, true, nullptr, m1, s1});
 
                 launch_merge(n_splits, part_acc, part_m, part_l, acc_s, ml_s);
                 return true;
@@ -2803,16 +2969,27 @@ bool q4_qsa_attend_nvfp4_gated_try(const float* q, const uint8_t* k_nvfp4, const
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::Attention, 2ULL * uint64_t(q_b) + kv_b,
                                     4ULL * uint64_t(rows) * uint64_t(n_head) * uint64_t(sel_cap) * uint64_t(dim)});
     }
-    const void* r1[8] = {q, k_nvfp4, v_nvfp4, sel_ids, sel_count, part_acc, part_m, part_l};
-    const gpu::metal::Access m1[8] = {
-        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
-        gpu::metal::Access::R, gpu::metal::Access::R,
-        gpu::metal::Access::W, gpu::metal::Access::W, gpu::metal::Access::W
-    };
-    const size_t s1[8] = {q_b, 0ULL, 0ULL, ids_b, cnt_b, 4ULL * acc_floats, 4ULL * ml_floats, 4ULL * ml_floats};
-    const char* ksplit = (G <= 8) ? "q4_qsa_attend_split_nvfp4_8" : "q4_qsa_attend_split_nvfp4_16";
+    const void* r1[10]{};
+    gpu::metal::Access m1[10]{};
+    size_t s1[10]{};
+    size_t nr1 = 0;
+    append_unique_ref(r1, m1, s1, nr1, q, gpu::metal::Access::R, q_b);
+    append_unique_ref(r1, m1, s1, nr1, k_nvfp4, gpu::metal::Access::R, 0ULL);
+    append_unique_ref(r1, m1, s1, nr1, v_nvfp4, gpu::metal::Access::R, 0ULL);
+    if (has_cow) {
+        append_unique_ref(r1, m1, s1, nr1, pfx->k_nvfp4, gpu::metal::Access::R, pfx_b);
+        append_unique_ref(r1, m1, s1, nr1, pfx->v_nvfp4, gpu::metal::Access::R, pfx_b);
+    }
+    append_unique_ref(r1, m1, s1, nr1, sel_ids, gpu::metal::Access::R, ids_b);
+    append_unique_ref(r1, m1, s1, nr1, sel_count, gpu::metal::Access::R, cnt_b);
+    append_unique_ref(r1, m1, s1, nr1, part_acc, gpu::metal::Access::W, 4ULL * acc_floats);
+    append_unique_ref(r1, m1, s1, nr1, part_m, gpu::metal::Access::W, 4ULL * ml_floats);
+    append_unique_ref(r1, m1, s1, nr1, part_l, gpu::metal::Access::W, 4ULL * ml_floats);
+    const char* ksplit = has_cow
+        ? ((G <= 8) ? "q4_qsa_attend_split_nvfp4_cow_8" : "q4_qsa_attend_split_nvfp4_cow_16")
+        : ((G <= 8) ? "q4_qsa_attend_split_nvfp4_8" : "q4_qsa_attend_split_nvfp4_16");
     run(ksplit, a, stream, {uint32_t(n_chunks), uint32_t(n_kv), uint32_t(rows)}, 256,
-        {r1, 8u, true, nullptr, m1, s1});
+        {r1, nr1, true, nullptr, m1, s1});
 
     launch_merge(n_chunks, part_acc, part_m, part_l, acc_floats, ml_floats);
     return true;
@@ -2821,15 +2998,23 @@ bool q4_qsa_attend_nvfp4_gated_try(const float* q, const uint8_t* k_nvfp4, const
 void q4_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
                      int64_t pos, int rows, float* out, float* part_buf, size_t part_floats,
                      int dim, int n_head, int n_kv, float scale, void* stream,
-                     bool whole, const long long* at, int room, int ring, float* ml_out) {
+                     bool whole, const long long* at, int room, int ring, float* ml_out,
+                     const QsaKv2Seg* pfx) {
     if (rows <= 0) return;
     if (!q || !out)
         throw std::invalid_argument("q4_attend_nvfp4: null q or out");
     if (n_kv <= 0 || n_head <= 0 || (n_head % n_kv) != 0)
         throw std::invalid_argument("q4_attend_nvfp4: unsupported head geometry");
     const int G = n_head / n_kv;
-    if (dim <= 0 || dim > 256 || (dim % kKvNvfp4Group) != 0 || G < 1 || G > 16 || !k_nvfp4 || !v_nvfp4)
-        throw std::invalid_argument("q4_attend_nvfp4: unsupported head geometry or null NVFP4 pools");
+    const bool has_cow = (pfx != nullptr && pfx->pfx_len > 0);
+    if (dim <= 0 || dim > 256 || (dim % kKvNvfp4Group) != 0 || G < 1 || G > 16)
+        throw std::invalid_argument("q4_attend_nvfp4: unsupported head geometry");
+    if (has_cow) {
+        if (!pfx->k_nvfp4 || !pfx->v_nvfp4)
+            throw std::invalid_argument("q4_attend_nvfp4: null NVFP4 prefix pools");
+    } else if (!k_nvfp4 || !v_nvfp4) {
+        throw std::invalid_argument("q4_attend_nvfp4: null NVFP4 pools");
+    }
     if (at && room < 1)
         throw std::invalid_argument("q4_attend_nvfp4: device position `at` requires room >= 1");
 
@@ -2854,6 +3039,7 @@ void q4_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nv
 
     const size_t q_b = 4ULL * size_t(rows) * size_t(n_head) * size_t(dim);
     const size_t ml_out_b = ml_out ? (8ULL * size_t(rows) * size_t(n_head)) : 0ULL;
+    const size_t pfx_b = has_cow ? size_t(pfx->pfx_len) * kv_nvfp4_bytes_per_row(n_kv, dim) : 0ULL;
     if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
         const uint64_t kv_rows = uint64_t(std::max<int64_t>(max_keys, 0));
         const uint64_t kv_b = 2ULL * kv_rows * uint64_t(n_kv) * uint64_t(kv_nvfp4_bytes_per_head(dim));
@@ -2867,6 +3053,9 @@ void q4_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nv
     a.p[2] = v_nvfp4;
     a.p[7] = at;
     a.p[8] = ml_out;
+    a.pfx_p[0] = has_cow ? pfx->k_nvfp4 : nullptr;
+    a.pfx_p[2] = has_cow ? pfx->v_nvfp4 : nullptr;
+    a.pfx_len = has_cow ? pfx->pfx_len : 0;
     a.pos = pos;
     a.n[0] = rows;
     a.n[1] = n_chunks;
@@ -2889,21 +3078,27 @@ void q4_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nv
         a.p[11] = part_l;
         a.p[12] = out;
 
-        const void* r1[7]{};
-        gpu::metal::Access m1[7]{};
-        size_t s1[7]{};
+        const void* r1[9]{};
+        gpu::metal::Access m1[9]{};
+        size_t s1[9]{};
         size_t nr1 = 0;
-        r1[nr1] = q;        m1[nr1] = gpu::metal::Access::R; s1[nr1++] = q_b;
-        r1[nr1] = k_nvfp4;  m1[nr1] = gpu::metal::Access::R; s1[nr1++] = 0ULL;
-        r1[nr1] = v_nvfp4;  m1[nr1] = gpu::metal::Access::R; s1[nr1++] = 0ULL;
-        if (at != nullptr) {
-            r1[nr1] = at;   m1[nr1] = gpu::metal::Access::R; s1[nr1++] = 8ULL;
+        append_unique_ref(r1, m1, s1, nr1, q, gpu::metal::Access::R, q_b);
+        append_unique_ref(r1, m1, s1, nr1, k_nvfp4, gpu::metal::Access::R, 0ULL);
+        append_unique_ref(r1, m1, s1, nr1, v_nvfp4, gpu::metal::Access::R, 0ULL);
+        if (has_cow) {
+            append_unique_ref(r1, m1, s1, nr1, pfx->k_nvfp4, gpu::metal::Access::R, pfx_b);
+            append_unique_ref(r1, m1, s1, nr1, pfx->v_nvfp4, gpu::metal::Access::R, pfx_b);
         }
-        r1[nr1] = part_acc; m1[nr1] = gpu::metal::Access::W; s1[nr1++] = 4ULL * acc_floats;
-        r1[nr1] = part_m;   m1[nr1] = gpu::metal::Access::W; s1[nr1++] = 4ULL * ml_floats;
-        r1[nr1] = part_l;   m1[nr1] = gpu::metal::Access::W; s1[nr1++] = 4ULL * ml_floats;
+        if (at != nullptr) {
+            append_unique_ref(r1, m1, s1, nr1, at, gpu::metal::Access::R, 8ULL);
+        }
+        append_unique_ref(r1, m1, s1, nr1, part_acc, gpu::metal::Access::W, 4ULL * acc_floats);
+        append_unique_ref(r1, m1, s1, nr1, part_m, gpu::metal::Access::W, 4ULL * ml_floats);
+        append_unique_ref(r1, m1, s1, nr1, part_l, gpu::metal::Access::W, 4ULL * ml_floats);
 
-        const char* ksplit = (G <= 8) ? "q4_attend_nvfp4_split_8" : "q4_attend_nvfp4_split_16";
+        const char* ksplit = has_cow
+            ? ((G <= 8) ? "q4_attend_nvfp4_split_cow_8" : "q4_attend_nvfp4_split_cow_16")
+            : ((G <= 8) ? "q4_attend_nvfp4_split_8" : "q4_attend_nvfp4_split_16");
         run(ksplit, a, stream, {uint32_t(n_chunks), uint32_t(n_kv), uint32_t(rows)}, 256,
             {r1, nr1, true, nullptr, m1, s1});
 
@@ -2924,24 +3119,31 @@ void q4_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nv
     }
 
     a.p[9] = out;
-    const void* r[6]{};
-    gpu::metal::Access m[6]{};
-    size_t s[6]{};
+    const void* r[8]{};
+    gpu::metal::Access m[8]{};
+    size_t s[8]{};
     size_t nr = 0;
-    r[nr] = q;       m[nr] = gpu::metal::Access::R; s[nr++] = q_b;
-    r[nr] = k_nvfp4; m[nr] = gpu::metal::Access::R; s[nr++] = 0ULL;
-    r[nr] = v_nvfp4; m[nr] = gpu::metal::Access::R; s[nr++] = 0ULL;
-    r[nr] = out;     m[nr] = gpu::metal::Access::W; s[nr++] = q_b;
+    append_unique_ref(r, m, s, nr, q, gpu::metal::Access::R, q_b);
+    append_unique_ref(r, m, s, nr, k_nvfp4, gpu::metal::Access::R, 0ULL);
+    append_unique_ref(r, m, s, nr, v_nvfp4, gpu::metal::Access::R, 0ULL);
+    if (has_cow) {
+        append_unique_ref(r, m, s, nr, pfx->k_nvfp4, gpu::metal::Access::R, pfx_b);
+        append_unique_ref(r, m, s, nr, pfx->v_nvfp4, gpu::metal::Access::R, pfx_b);
+    }
+    append_unique_ref(r, m, s, nr, out, gpu::metal::Access::W, q_b);
     if (at != nullptr) {
-        r[nr] = at;  m[nr] = gpu::metal::Access::R; s[nr++] = 8ULL;
+        append_unique_ref(r, m, s, nr, at, gpu::metal::Access::R, 8ULL);
     }
     if (ml_out != nullptr) {
-        r[nr] = ml_out; m[nr] = gpu::metal::Access::W; s[nr++] = ml_out_b;
+        append_unique_ref(r, m, s, nr, ml_out, gpu::metal::Access::W, ml_out_b);
     }
     const bool use_mma = (dim == 256 && G <= 8 && !at && !ml_out && gpu::metal::optimize() &&
                           g_qsa_nvfp4_tc.load(std::memory_order_relaxed));
-    const char* kbatch = use_mma ? "q4_attend_nvfp4_batch_mma_8"
-                                 : (G <= 8 ? "q4_attend_nvfp4_batch_8" : "q4_attend_nvfp4_batch_16");
+    const char* kbatch = has_cow
+        ? (use_mma ? "q4_attend_nvfp4_batch_mma_cow_8"
+                   : (G <= 8 ? "q4_attend_nvfp4_batch_cow_8" : "q4_attend_nvfp4_batch_cow_16"))
+        : (use_mma ? "q4_attend_nvfp4_batch_mma_8"
+                   : (G <= 8 ? "q4_attend_nvfp4_batch_8" : "q4_attend_nvfp4_batch_16"));
     run(kbatch, a, stream, {uint32_t(n_kv), uint32_t(rows), 1}, use_mma ? 128 : 256,
         {r, nr, true, nullptr, m, s});
 }
@@ -3775,6 +3977,7 @@ std::atomic<int> g_qsa_topk_small_override{-1};
 std::atomic<int> g_qsa_merge_gate_q8_override{-1};
 std::atomic<int> g_qsa_topk_decode_par_override{-1};
 std::atomic<int> g_qsa_decode_u16_override{-1};
+std::atomic<int> g_qsa_score_simt_r_override{-1};
 }  // namespace
 
 void set_gr_v2_for_test(int mode) noexcept { g_gr_v2_override.store(mode, std::memory_order_release); }
@@ -3789,6 +3992,9 @@ void set_qsa_topk_decode_par_for_test(int mode) noexcept {
 }
 void set_qsa_decode_u16_for_test(int mode) noexcept {
     g_qsa_decode_u16_override.store(mode, std::memory_order_release);
+}
+void q4_metal_qsa_score_simt_r_set_override(int v) noexcept {
+    g_qsa_score_simt_r_override.store(v, std::memory_order_release);
 }
 
 bool q4_metal_gr_v2_enabled() noexcept {
@@ -3808,11 +4014,14 @@ bool q4_metal_qsa_topk_small_enabled() noexcept {
 }
 
 bool q4_metal_qsa_merge_gate_q8_enabled() noexcept {
+    if (!gpu::metal::optimize()) return false;
     const int ov = g_qsa_merge_gate_q8_override.load(std::memory_order_acquire);
     if (__builtin_expect(ov >= 0, 0)) return ov != 0;
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_MERGE_GATE_Q8");
     if (env >= 0) return env != 0;
-    return metal_detail::metal_autotune_enabled() && metal_detail::metal_m5_decode_enabled();
+    return metal_detail::metal_autotune_enabled() &&
+           (metal_detail::metal_m5_decode_enabled() ||
+            metal_detail::is_apple9_verified_tier(metal_detail::hw_topo()));
 }
 
 bool q4_metal_qsa_topk_decode_par_enabled() noexcept {
@@ -3820,7 +4029,25 @@ bool q4_metal_qsa_topk_decode_par_enabled() noexcept {
     const int ov = g_qsa_topk_decode_par_override.load(std::memory_order_acquire);
     if (__builtin_expect(ov >= 0, 0)) return ov != 0;
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_TOPK_DECODE_PAR");
-    return env == 1;
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().qsa_topk_decode_par;
+}
+
+void q4_metal_qsa_topk_dp_prewarm(void* stream) {
+    if (!stream || !q4_metal_qsa_topk_decode_par_enabled()) return;
+    if (!qsa_topk_dp_caps().ready) return;
+    if (gpu::stream_capturing(static_cast<gpu::Stream>(stream))) return;
+    (void) qsa_topk_dp_scratch().acquire(stream, /*capturing=*/false);
+}
+
+bool q4_metal_qsa_score_simt_r_enabled() noexcept {
+    if (!gpu::metal::optimize()) return false;
+    const int ov = g_qsa_score_simt_r_override.load(std::memory_order_acquire);
+    if (__builtin_expect(ov >= 0, 0)) return ov != 0;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_SCORE_SIMT_R");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_autotune_enabled() &&
+           metal_detail::is_apple9_verified_tier(metal_detail::hw_topo());
 }
 
 bool q4_metal_qsa_decode_u16_enabled() noexcept {
@@ -3831,7 +4058,7 @@ bool q4_metal_qsa_decode_u16_enabled() noexcept {
         on = (ov != 0);
     } else {
         static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_DECODE_U16");
-        on = (env == 1);
+        on = (env >= 0) ? (env != 0) : metal_detail::metal_tier_defaults_now().qsa_decode_u16;
     }
     if (!on) return false;
     return qsa_mpp_ready() && qsa_decode_u16_ready();
@@ -4474,8 +4701,9 @@ struct Q4KvSeqsArgs {
     const void* pfx_v_data[32]{};
     const void* pfx_v_scales[32]{};
     int32_t pfx_len[32]{};
-    int n_rows = 0, kv_elems = 0, n_head = 0, n_kv = 0, splits = 1, is_q8 = 0, sel_cap = 0, pad0 = 0;
-    float scale = 0.0f, pad1 = 0.0f;
+    int n_rows = 0, kv_elems = 0, n_head = 0, n_kv = 0, splits = 1, is_q8 = 0, sel_cap = 0, is_nvfp4 = 0;
+    float scale = 0.0f;
+    int head_dim = 0;
 };
 static_assert(sizeof(Q4KvSeqsArgs) == 2280);
 
@@ -4493,9 +4721,64 @@ void* q4_attend_seqs_scratch(size_t& out_floats) {
 
 }  // namespace
 
+bool q4_metal_batch_nvfp4_enabled() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_METAL_BATCH_NVFP4");
+        return !(v && v[0] == '0' && v[1] == '\0');
+    }();
+    return on;
+}
+
 void q4_kv_store_seqs_metal(const float* k, const float* v, const Q4MetalKvSeqs& seqs, const long long* at,
-                            int kv_elems, void* stream) {
+                            int kv_elems, void* stream, int head_dim) {
     if (seqs.n_rows <= 0 || seqs.n_rows > Q4MetalKvSeqs::kMax || kv_elems <= 0) return;
+    if (seqs.is_q8 && seqs.is_nvfp4)
+        throw std::invalid_argument("q4_kv_store_seqs_metal: is_q8 and is_nvfp4 are mutually exclusive");
+    if (seqs.is_nvfp4) {
+        if (head_dim <= 0 || head_dim > 1024 || (head_dim % kKvNvfp4Group) != 0 || (kv_elems % head_dim) != 0)
+            throw std::invalid_argument("q4_kv_store_seqs_metal: invalid NVFP4 head_dim or kv_elems");
+        const int n_kv = kv_elems / head_dim;
+        Q4KvSeqsArgs a;
+        a.p[0] = k;
+        a.p[1] = v;
+        a.p[2] = at;
+        a.n_rows = seqs.n_rows;
+        a.kv_elems = kv_elems;
+        a.n_kv = n_kv;
+        a.is_nvfp4 = 1;
+        a.head_dim = head_dim;
+
+        const void* refs[70]{};
+        gpu::metal::Access modes[70]{};
+        size_t sizes[70]{};
+        size_t nr = 0;
+        const size_t in_b = 4ULL * size_t(seqs.n_rows) * size_t(kv_elems);
+        append_unique_ref(refs, modes, sizes, nr, k, gpu::metal::Access::R, in_b);
+        append_unique_ref(refs, modes, sizes, nr, v, gpu::metal::Access::R, in_b);
+        append_unique_ref(refs, modes, sizes, nr, at, gpu::metal::Access::R, 16ULL * size_t(seqs.n_rows));
+        for (int r = 0; r < seqs.n_rows; ++r) {
+            if (seqs.pfx_len[r] < 0)
+                throw std::invalid_argument("q4_kv_store_seqs_metal: negative pfx_len");
+            if (!seqs.k_data[r] || !seqs.v_data[r]) {
+                if (seqs.pfx_len[r] == 0)
+                    throw std::invalid_argument("q4_kv_store_seqs_metal: null NVFP4 buffer");
+            }
+            a.k_data[r] = seqs.k_data[r];
+            a.v_data[r] = seqs.v_data[r];
+            a.pfx_len[r] = seqs.pfx_len[r];
+            append_unique_ref(refs, modes, sizes, nr, seqs.k_data[r], gpu::metal::Access::W, 0ULL);
+            append_unique_ref(refs, modes, sizes, nr, seqs.v_data[r], gpu::metal::Access::W, 0ULL);
+        }
+        if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+            const uint64_t out_b = 2ULL * uint64_t(seqs.n_rows) * uint64_t(kv_nvfp4_bytes_per_row(n_kv, head_dim));
+            gpu::metal::prof_push_hint({gpu::metal::ProfCat::KvCopy, 2ULL * uint64_t(in_b) + out_b, 0ULL});
+        }
+        const uint32_t blocks_per_head = uint32_t((head_dim + 31) / 32);
+        run("q4_kv_store_seqs_nvfp4_kernel", a, stream,
+            {blocks_per_head * uint32_t(n_kv), uint32_t(seqs.n_rows), 2u}, 32u,
+            {refs, nr, true, nullptr, modes, sizes});
+        return;
+    }
     if (seqs.is_q8 && (kv_elems % 32) != 0) throw std::invalid_argument("q4_kv_store_seqs_metal: kv_elems % 32");
     Q4KvSeqsArgs a;
     a.p[0] = k;
@@ -4510,9 +4793,9 @@ void q4_kv_store_seqs_metal(const float* k, const float* v, const Q4MetalKvSeqs&
     size_t sizes[136]{};
     size_t nr = 0;
     const size_t in_b = 4ULL * size_t(seqs.n_rows) * size_t(kv_elems);
-    refs[nr] = k; modes[nr] = gpu::metal::Access::R; sizes[nr++] = in_b;
-    refs[nr] = v; modes[nr] = gpu::metal::Access::R; sizes[nr++] = in_b;
-    refs[nr] = at; modes[nr] = gpu::metal::Access::R; sizes[nr++] = 16ULL * size_t(seqs.n_rows);
+    append_unique_ref(refs, modes, sizes, nr, k, gpu::metal::Access::R, in_b);
+    append_unique_ref(refs, modes, sizes, nr, v, gpu::metal::Access::R, in_b);
+    append_unique_ref(refs, modes, sizes, nr, at, gpu::metal::Access::R, 16ULL * size_t(seqs.n_rows));
     for (int r = 0; r < seqs.n_rows; ++r) {
         a.k_data[r] = seqs.k_data[r];
         a.k_scales[r] = seqs.k_scales[r];
@@ -4520,13 +4803,11 @@ void q4_kv_store_seqs_metal(const float* k, const float* v, const Q4MetalKvSeqs&
         a.v_scales[r] = seqs.v_scales[r];
         a.pfx_len[r] = seqs.is_q8 ? seqs.pfx_len[r] : 0;
         if (a.pfx_len[r] < 0) throw std::invalid_argument("q4_kv_store_seqs_metal: negative pfx_len");
-        if (r == 0 || seqs.k_data[r] != seqs.k_data[r - 1]) {
-            refs[nr] = seqs.k_data[r]; modes[nr] = gpu::metal::Access::W; sizes[nr++] = 0ULL;
-            refs[nr] = seqs.v_data[r]; modes[nr] = gpu::metal::Access::W; sizes[nr++] = 0ULL;
-            if (seqs.is_q8) {
-                refs[nr] = seqs.k_scales[r]; modes[nr] = gpu::metal::Access::W; sizes[nr++] = 0ULL;
-                refs[nr] = seqs.v_scales[r]; modes[nr] = gpu::metal::Access::W; sizes[nr++] = 0ULL;
-            }
+        append_unique_ref(refs, modes, sizes, nr, seqs.k_data[r], gpu::metal::Access::W, 0ULL);
+        append_unique_ref(refs, modes, sizes, nr, seqs.v_data[r], gpu::metal::Access::W, 0ULL);
+        if (seqs.is_q8) {
+            append_unique_ref(refs, modes, sizes, nr, seqs.k_scales[r], gpu::metal::Access::W, 0ULL);
+            append_unique_ref(refs, modes, sizes, nr, seqs.v_scales[r], gpu::metal::Access::W, 0ULL);
         }
     }
     if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
@@ -4543,17 +4824,19 @@ bool q4_attend_seqs_256_metal(const float* q, const Q4MetalKvSeqs& seqs, const l
                               float* out, const float* qg, void* q8_out, int n_head, int n_kv, float scale,
                               void* stream) {
     if (seqs.n_rows <= 0 || seqs.n_rows > Q4MetalKvSeqs::kMax || n_kv <= 0 || (n_head % n_kv) != 0) return false;
+    if (seqs.is_q8 && seqs.is_nvfp4) return false;
     if (!q || !at || (!out && !q8_out)) return false;
 
     size_t kSplitFloats = 0;
     void* scratch = q4_attend_seqs_scratch(kSplitFloats);
-    if (!scratch) return false;
+    const size_t min_split_floats = size_t(seqs.n_rows) * size_t(n_head) * 258ULL;
+    if (!scratch || kSplitFloats < min_split_floats) return false;
 
     const int64_t keys = std::max<int64_t>(max_room / 2, 1);
     int splits = 1;
     if (keys >= 64) {
         splits = int(std::min<int64_t>((keys + 127) / 128, 32));
-        splits = int(std::min<size_t>(size_t(splits), kSplitFloats / (size_t(seqs.n_rows) * size_t(n_head) * 258ULL)));
+        splits = int(std::min<size_t>(size_t(splits), kSplitFloats / min_split_floats));
         splits = std::max(splits, 1);
     }
 
@@ -4576,6 +4859,8 @@ bool q4_attend_seqs_256_metal(const float* q, const Q4MetalKvSeqs& seqs, const l
     a.n_kv = n_kv;
     a.splits = splits;
     a.is_q8 = seqs.is_q8;
+    a.is_nvfp4 = seqs.is_nvfp4;
+    a.head_dim = 256;
     a.scale = scale;
 
     const void* refs1[264]{};
@@ -4585,44 +4870,64 @@ bool q4_attend_seqs_256_metal(const float* q, const Q4MetalKvSeqs& seqs, const l
     const size_t q_b = 4ULL * size_t(seqs.n_rows) * size_t(n_head) * 256ULL;
     const size_t at_b = 16ULL * size_t(seqs.n_rows);
     const size_t scr_b = 4ULL * size_t(splits) * size_t(seqs.n_rows) * size_t(n_head) * 258ULL;
-    refs1[nr1] = q;       modes1[nr1] = gpu::metal::Access::R; sizes1[nr1++] = q_b;
-    refs1[nr1] = at;      modes1[nr1] = gpu::metal::Access::R; sizes1[nr1++] = at_b;
-    refs1[nr1] = scratch; modes1[nr1] = gpu::metal::Access::W; sizes1[nr1++] = scr_b;
+    append_unique_ref(refs1, modes1, sizes1, nr1, q, gpu::metal::Access::R, q_b);
+    append_unique_ref(refs1, modes1, sizes1, nr1, at, gpu::metal::Access::R, at_b);
+    append_unique_ref(refs1, modes1, sizes1, nr1, scratch, gpu::metal::Access::W, scr_b);
+    bool any_nv4_cow = false;
     for (int r = 0; r < seqs.n_rows; ++r) {
         a.k_data[r] = seqs.k_data[r];
         a.k_scales[r] = seqs.k_scales[r];
         a.v_data[r] = seqs.v_data[r];
         a.v_scales[r] = seqs.v_scales[r];
-        a.pfx_len[r] = seqs.is_q8 ? seqs.pfx_len[r] : 0;
-        if (a.pfx_len[r] > 0) {
-            if (!seqs.pfx_k_data[r] || !seqs.pfx_k_scales[r] || !seqs.pfx_v_data[r] || !seqs.pfx_v_scales[r]) return false;
-            a.pfx_k_data[r] = seqs.pfx_k_data[r];
-            a.pfx_k_scales[r] = seqs.pfx_k_scales[r];
-            a.pfx_v_data[r] = seqs.pfx_v_data[r];
-            a.pfx_v_scales[r] = seqs.pfx_v_scales[r];
-        }
-        if (r == 0 || seqs.k_data[r] != seqs.k_data[r - 1]) {
-            refs1[nr1] = seqs.k_data[r]; modes1[nr1] = gpu::metal::Access::R; sizes1[nr1++] = 0ULL;
-            refs1[nr1] = seqs.v_data[r]; modes1[nr1] = gpu::metal::Access::R; sizes1[nr1++] = 0ULL;
-            if (seqs.is_q8) {
-                refs1[nr1] = seqs.k_scales[r]; modes1[nr1] = gpu::metal::Access::R; sizes1[nr1++] = 0ULL;
-                refs1[nr1] = seqs.v_scales[r]; modes1[nr1] = gpu::metal::Access::R; sizes1[nr1++] = 0ULL;
+        if (seqs.is_nvfp4) {
+            if (seqs.pfx_len[r] < 0) return false;
+            a.pfx_len[r] = seqs.pfx_len[r];
+            if (a.pfx_len[r] > 0) {
+                if (!seqs.pfx_k_data[r] || !seqs.pfx_v_data[r]) return false;
+                a.pfx_k_data[r] = seqs.pfx_k_data[r];
+                a.pfx_v_data[r] = seqs.pfx_v_data[r];
+                any_nv4_cow = true;
+                const size_t pfx_b = size_t(a.pfx_len[r]) * kv_nvfp4_bytes_per_row(n_kv, 256);
+                append_unique_ref(refs1, modes1, sizes1, nr1, a.pfx_k_data[r], gpu::metal::Access::R, pfx_b);
+                append_unique_ref(refs1, modes1, sizes1, nr1, a.pfx_v_data[r], gpu::metal::Access::R, pfx_b);
+            } else if (!seqs.k_data[r] || !seqs.v_data[r]) {
+                return false;
             }
-        }
-        if (a.pfx_len[r] > 0 && (r == 0 || a.pfx_k_data[r] != a.pfx_k_data[r - 1])) {
-            refs1[nr1] = a.pfx_k_data[r];   modes1[nr1] = gpu::metal::Access::R; sizes1[nr1++] = 0ULL;
-            refs1[nr1] = a.pfx_k_scales[r]; modes1[nr1] = gpu::metal::Access::R; sizes1[nr1++] = 0ULL;
-            refs1[nr1] = a.pfx_v_data[r];   modes1[nr1] = gpu::metal::Access::R; sizes1[nr1++] = 0ULL;
-            refs1[nr1] = a.pfx_v_scales[r]; modes1[nr1] = gpu::metal::Access::R; sizes1[nr1++] = 0ULL;
+            append_unique_ref(refs1, modes1, sizes1, nr1, seqs.k_data[r], gpu::metal::Access::R, 0ULL);
+            append_unique_ref(refs1, modes1, sizes1, nr1, seqs.v_data[r], gpu::metal::Access::R, 0ULL);
+        } else if (seqs.is_q8) {
+            if (seqs.pfx_len[r] < 0) return false;
+            a.pfx_len[r] = seqs.pfx_len[r];
+            if (a.pfx_len[r] > 0) {
+                if (!seqs.pfx_k_data[r] || !seqs.pfx_k_scales[r] || !seqs.pfx_v_data[r] || !seqs.pfx_v_scales[r]) return false;
+                a.pfx_k_data[r] = seqs.pfx_k_data[r];
+                a.pfx_k_scales[r] = seqs.pfx_k_scales[r];
+                a.pfx_v_data[r] = seqs.pfx_v_data[r];
+                a.pfx_v_scales[r] = seqs.pfx_v_scales[r];
+                append_unique_ref(refs1, modes1, sizes1, nr1, a.pfx_k_data[r], gpu::metal::Access::R, 0ULL);
+                append_unique_ref(refs1, modes1, sizes1, nr1, a.pfx_k_scales[r], gpu::metal::Access::R, 0ULL);
+                append_unique_ref(refs1, modes1, sizes1, nr1, a.pfx_v_data[r], gpu::metal::Access::R, 0ULL);
+                append_unique_ref(refs1, modes1, sizes1, nr1, a.pfx_v_scales[r], gpu::metal::Access::R, 0ULL);
+            }
+            append_unique_ref(refs1, modes1, sizes1, nr1, seqs.k_data[r], gpu::metal::Access::R, 0ULL);
+            append_unique_ref(refs1, modes1, sizes1, nr1, seqs.v_data[r], gpu::metal::Access::R, 0ULL);
+            append_unique_ref(refs1, modes1, sizes1, nr1, seqs.k_scales[r], gpu::metal::Access::R, 0ULL);
+            append_unique_ref(refs1, modes1, sizes1, nr1, seqs.v_scales[r], gpu::metal::Access::R, 0ULL);
+        } else {
+            append_unique_ref(refs1, modes1, sizes1, nr1, seqs.k_data[r], gpu::metal::Access::R, 0ULL);
+            append_unique_ref(refs1, modes1, sizes1, nr1, seqs.v_data[r], gpu::metal::Access::R, 0ULL);
         }
     }
     if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        const uint64_t kv_bytes = seqs.is_q8 ? (uint64_t(keys) * uint64_t(n_kv) * 272ULL * 2ULL * uint64_t(seqs.n_rows))
-                                             : (4ULL * uint64_t(keys) * uint64_t(n_kv) * 256ULL * uint64_t(seqs.n_rows));
+        const uint64_t kv_bytes = seqs.is_nvfp4
+                                      ? (uint64_t(keys) * uint64_t(n_kv) * 144ULL * 2ULL * uint64_t(seqs.n_rows))
+                                      : (seqs.is_q8 ? (uint64_t(keys) * uint64_t(n_kv) * 272ULL * 2ULL * uint64_t(seqs.n_rows))
+                                                    : (4ULL * uint64_t(keys) * uint64_t(n_kv) * 256ULL * uint64_t(seqs.n_rows)));
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::Attention, 2ULL * uint64_t(q_b) + kv_bytes,
                                     4ULL * uint64_t(seqs.n_rows) * uint64_t(n_head) * uint64_t(keys) * 256ULL});
     }
-    const char* k1 = seqs.is_q8 ? "q4_attend_seqs_256_q8" : "q4_attend_seqs_256_f16";
+    const char* k1 = seqs.is_nvfp4 ? (any_nv4_cow ? "q4_attend_seqs_256_nvfp4_cow" : "q4_attend_seqs_256_nvfp4")
+                                   : (seqs.is_q8 ? "q4_attend_seqs_256_q8" : "q4_attend_seqs_256_f16");
     run(k1, a, stream, {uint32_t(n_kv * n_gqa), uint32_t(seqs.n_rows), uint32_t(splits)},
         uint32_t(32 * groups), {refs1, nr1, true, nullptr, modes1, sizes1}, shared);
 
@@ -4645,17 +4950,19 @@ bool q4_attend_seqs_256_qsa_metal(const float* q, const Q4MetalKvSeqs& seqs, con
                                   const int32_t* sel_count, int max_sel, float* out, const float* qg, void* q8_out,
                                   int n_head, int n_kv, float scale, void* stream) {
     if (seqs.n_rows <= 0 || seqs.n_rows > Q4MetalKvSeqs::kMax || n_kv <= 0 || (n_head % n_kv) != 0) return false;
+    if (seqs.is_q8 && seqs.is_nvfp4) return false;
     if (!q || !sel_ids || !sel_count || sel_cap <= 0 || (!out && !q8_out)) return false;
 
     size_t kSplitFloats = 0;
     void* scratch = q4_attend_seqs_scratch(kSplitFloats);
-    if (!scratch) return false;
+    const size_t min_split_floats = size_t(seqs.n_rows) * size_t(n_head) * 258ULL;
+    if (!scratch || kSplitFloats < min_split_floats) return false;
 
     const int64_t keys = std::max<int64_t>(max_sel, 1);
     int splits = 1;
     if (keys >= 64) {
         splits = int(std::min<int64_t>((keys + 127) / 128, 32));
-        splits = int(std::min<size_t>(size_t(splits), kSplitFloats / (size_t(seqs.n_rows) * size_t(n_head) * 258ULL)));
+        splits = int(std::min<size_t>(size_t(splits), kSplitFloats / min_split_floats));
         splits = std::max(splits, 1);
     }
 
@@ -4679,6 +4986,8 @@ bool q4_attend_seqs_256_qsa_metal(const float* q, const Q4MetalKvSeqs& seqs, con
     a.n_kv = n_kv;
     a.splits = splits;
     a.is_q8 = seqs.is_q8;
+    a.is_nvfp4 = seqs.is_nvfp4;
+    a.head_dim = 256;
     a.sel_cap = sel_cap;
     a.scale = scale;
 
@@ -4690,45 +4999,65 @@ bool q4_attend_seqs_256_qsa_metal(const float* q, const Q4MetalKvSeqs& seqs, con
     const size_t ids_b = 4ULL * size_t(seqs.n_rows) * size_t(sel_cap);
     const size_t cnt_b = 4ULL * size_t(seqs.n_rows);
     const size_t scr_b = 4ULL * size_t(splits) * size_t(seqs.n_rows) * size_t(n_head) * 258ULL;
-    refs1[nr1] = q;         modes1[nr1] = gpu::metal::Access::R; sizes1[nr1++] = q_b;
-    refs1[nr1] = sel_ids;   modes1[nr1] = gpu::metal::Access::R; sizes1[nr1++] = ids_b;
-    refs1[nr1] = sel_count; modes1[nr1] = gpu::metal::Access::R; sizes1[nr1++] = cnt_b;
-    refs1[nr1] = scratch;   modes1[nr1] = gpu::metal::Access::W; sizes1[nr1++] = scr_b;
+    append_unique_ref(refs1, modes1, sizes1, nr1, q, gpu::metal::Access::R, q_b);
+    append_unique_ref(refs1, modes1, sizes1, nr1, sel_ids, gpu::metal::Access::R, ids_b);
+    append_unique_ref(refs1, modes1, sizes1, nr1, sel_count, gpu::metal::Access::R, cnt_b);
+    append_unique_ref(refs1, modes1, sizes1, nr1, scratch, gpu::metal::Access::W, scr_b);
+    bool any_nv4_cow = false;
     for (int r = 0; r < seqs.n_rows; ++r) {
         a.k_data[r] = seqs.k_data[r];
         a.k_scales[r] = seqs.k_scales[r];
         a.v_data[r] = seqs.v_data[r];
         a.v_scales[r] = seqs.v_scales[r];
-        a.pfx_len[r] = seqs.is_q8 ? seqs.pfx_len[r] : 0;
-        if (a.pfx_len[r] > 0) {
-            if (!seqs.pfx_k_data[r] || !seqs.pfx_k_scales[r] || !seqs.pfx_v_data[r] || !seqs.pfx_v_scales[r]) return false;
-            a.pfx_k_data[r] = seqs.pfx_k_data[r];
-            a.pfx_k_scales[r] = seqs.pfx_k_scales[r];
-            a.pfx_v_data[r] = seqs.pfx_v_data[r];
-            a.pfx_v_scales[r] = seqs.pfx_v_scales[r];
-        }
-        if (r == 0 || seqs.k_data[r] != seqs.k_data[r - 1]) {
-            refs1[nr1] = seqs.k_data[r]; modes1[nr1] = gpu::metal::Access::R; sizes1[nr1++] = 0ULL;
-            refs1[nr1] = seqs.v_data[r]; modes1[nr1] = gpu::metal::Access::R; sizes1[nr1++] = 0ULL;
-            if (seqs.is_q8) {
-                refs1[nr1] = seqs.k_scales[r]; modes1[nr1] = gpu::metal::Access::R; sizes1[nr1++] = 0ULL;
-                refs1[nr1] = seqs.v_scales[r]; modes1[nr1] = gpu::metal::Access::R; sizes1[nr1++] = 0ULL;
+        if (seqs.is_nvfp4) {
+            if (seqs.pfx_len[r] < 0) return false;
+            a.pfx_len[r] = seqs.pfx_len[r];
+            if (a.pfx_len[r] > 0) {
+                if (!seqs.pfx_k_data[r] || !seqs.pfx_v_data[r]) return false;
+                a.pfx_k_data[r] = seqs.pfx_k_data[r];
+                a.pfx_v_data[r] = seqs.pfx_v_data[r];
+                any_nv4_cow = true;
+                const size_t pfx_b = size_t(a.pfx_len[r]) * kv_nvfp4_bytes_per_row(n_kv, 256);
+                append_unique_ref(refs1, modes1, sizes1, nr1, a.pfx_k_data[r], gpu::metal::Access::R, pfx_b);
+                append_unique_ref(refs1, modes1, sizes1, nr1, a.pfx_v_data[r], gpu::metal::Access::R, pfx_b);
+            } else if (!seqs.k_data[r] || !seqs.v_data[r]) {
+                return false;
             }
-        }
-        if (a.pfx_len[r] > 0 && (r == 0 || a.pfx_k_data[r] != a.pfx_k_data[r - 1])) {
-            refs1[nr1] = a.pfx_k_data[r];   modes1[nr1] = gpu::metal::Access::R; sizes1[nr1++] = 0ULL;
-            refs1[nr1] = a.pfx_k_scales[r]; modes1[nr1] = gpu::metal::Access::R; sizes1[nr1++] = 0ULL;
-            refs1[nr1] = a.pfx_v_data[r];   modes1[nr1] = gpu::metal::Access::R; sizes1[nr1++] = 0ULL;
-            refs1[nr1] = a.pfx_v_scales[r]; modes1[nr1] = gpu::metal::Access::R; sizes1[nr1++] = 0ULL;
+            append_unique_ref(refs1, modes1, sizes1, nr1, seqs.k_data[r], gpu::metal::Access::R, 0ULL);
+            append_unique_ref(refs1, modes1, sizes1, nr1, seqs.v_data[r], gpu::metal::Access::R, 0ULL);
+        } else if (seqs.is_q8) {
+            if (seqs.pfx_len[r] < 0) return false;
+            a.pfx_len[r] = seqs.pfx_len[r];
+            if (a.pfx_len[r] > 0) {
+                if (!seqs.pfx_k_data[r] || !seqs.pfx_k_scales[r] || !seqs.pfx_v_data[r] || !seqs.pfx_v_scales[r]) return false;
+                a.pfx_k_data[r] = seqs.pfx_k_data[r];
+                a.pfx_k_scales[r] = seqs.pfx_k_scales[r];
+                a.pfx_v_data[r] = seqs.pfx_v_data[r];
+                a.pfx_v_scales[r] = seqs.pfx_v_scales[r];
+                append_unique_ref(refs1, modes1, sizes1, nr1, a.pfx_k_data[r], gpu::metal::Access::R, 0ULL);
+                append_unique_ref(refs1, modes1, sizes1, nr1, a.pfx_k_scales[r], gpu::metal::Access::R, 0ULL);
+                append_unique_ref(refs1, modes1, sizes1, nr1, a.pfx_v_data[r], gpu::metal::Access::R, 0ULL);
+                append_unique_ref(refs1, modes1, sizes1, nr1, a.pfx_v_scales[r], gpu::metal::Access::R, 0ULL);
+            }
+            append_unique_ref(refs1, modes1, sizes1, nr1, seqs.k_data[r], gpu::metal::Access::R, 0ULL);
+            append_unique_ref(refs1, modes1, sizes1, nr1, seqs.v_data[r], gpu::metal::Access::R, 0ULL);
+            append_unique_ref(refs1, modes1, sizes1, nr1, seqs.k_scales[r], gpu::metal::Access::R, 0ULL);
+            append_unique_ref(refs1, modes1, sizes1, nr1, seqs.v_scales[r], gpu::metal::Access::R, 0ULL);
+        } else {
+            append_unique_ref(refs1, modes1, sizes1, nr1, seqs.k_data[r], gpu::metal::Access::R, 0ULL);
+            append_unique_ref(refs1, modes1, sizes1, nr1, seqs.v_data[r], gpu::metal::Access::R, 0ULL);
         }
     }
     if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        const uint64_t kv_bytes = seqs.is_q8 ? (uint64_t(keys) * uint64_t(n_kv) * 272ULL * 2ULL * uint64_t(seqs.n_rows))
-                                             : (4ULL * uint64_t(keys) * uint64_t(n_kv) * 256ULL * uint64_t(seqs.n_rows));
+        const uint64_t kv_bytes = seqs.is_nvfp4
+                                      ? (uint64_t(keys) * uint64_t(n_kv) * 144ULL * 2ULL * uint64_t(seqs.n_rows))
+                                      : (seqs.is_q8 ? (uint64_t(keys) * uint64_t(n_kv) * 272ULL * 2ULL * uint64_t(seqs.n_rows))
+                                                    : (4ULL * uint64_t(keys) * uint64_t(n_kv) * 256ULL * uint64_t(seqs.n_rows)));
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::Attention, 2ULL * uint64_t(q_b) + kv_bytes + ids_b,
                                     4ULL * uint64_t(seqs.n_rows) * uint64_t(n_head) * uint64_t(keys) * 256ULL});
     }
-    const char* k1 = seqs.is_q8 ? "q4_attend_seqs_256_qsa_q8" : "q4_attend_seqs_256_qsa_f16";
+    const char* k1 = seqs.is_nvfp4 ? (any_nv4_cow ? "q4_attend_seqs_256_qsa_nvfp4_cow" : "q4_attend_seqs_256_qsa_nvfp4")
+                                   : (seqs.is_q8 ? "q4_attend_seqs_256_qsa_q8" : "q4_attend_seqs_256_qsa_f16");
     run(k1, a, stream, {uint32_t(n_kv * n_gqa), uint32_t(seqs.n_rows), uint32_t(splits)},
         uint32_t(32 * groups), {refs1, nr1, true, nullptr, modes1, sizes1}, shared);
 
@@ -4779,16 +5108,11 @@ void q4_ple_hist_commit(const float* ro_in, float* hist, int channels, int conv_
     if (n_keep <= 0 || channels <= 0) return;
     const int hlen = (conv_k - 1) * dil;
     if (hlen <= 0 || hlen > 16) throw std::invalid_argument("q4_ple_hist_commit: hist_len must be 1..16");
-    uint64_t path_bits = 0;
-    if (path) {
-        for (int i = 0; i < std::min(n_keep, 8); ++i) {
-            path_bits |= (uint64_t(uint8_t(path->idx[i])) << uint(i * 8));
-        }
-    }
+    if (path && n_keep > 16) throw std::invalid_argument("q4_ple_hist_commit: path supports n_keep <= 16");
     Q4Args a;
     a.p[0] = ro_in;
     a.p[1] = hist;
-    a.pos = static_cast<int64_t>(path_bits);
+    pack_commit_path(path, a.stride, a.kv_rs);
     a.n[0] = channels;
     a.n[1] = hlen;
     a.n[2] = n_keep;
@@ -5004,19 +5328,18 @@ struct MappedLayerTableCache {
 
 namespace {
 
-void q4_gdn_commit_all_layers_impl(const Q4GdnRoLayer* d_layers, int n_layers,
+void q4_gdn_commit_all_layers_impl(const Q4GdnRoLayer* h_layers, const Q4GdnRoLayer* cache_key, int n_layers,
                                    int s_dim, int v_heads, int k_heads, int n_keep,
                                    const Q4CommitPath* path, void* stream, bool try_v2,
                                    bool state_bf16) {
     if (n_layers <= 0 || n_keep <= 0) return;
     if (s_dim != 128) throw std::invalid_argument("q4_gdn_commit_all_layers: requires s_dim == 128");
-    const auto* h_layers = static_cast<const Q4GdnRoLayer*>(gpu::host_view(d_layers));
-    if (!h_layers) throw std::runtime_error("q4_gdn_commit_all_layers: d_layers has no Metal host_view");
+    if (!h_layers) throw std::runtime_error("q4_gdn_commit_all_layers: null host layer table");
 
     static MappedLayerTableCache<Q4GdnRoLayer> cache;
     std::lock_guard<std::mutex> lk(cache.mu);
     const bool capturing = gpu::stream_capturing(static_cast<gpu::Stream>(stream));
-    const bool hit = (!cache.has_host_mapped && cache.src == d_layers && cache.n == n_layers &&
+    const bool hit = (!cache.has_host_mapped && cache.src == cache_key && cache.n == n_layers &&
                       cache.dev_tbl != nullptr && same_gdn_ro_layers(cache.host_copy, h_layers, n_layers));
     if (!hit) {
         auto* dst = cache.prepare_write(n_layers, stream, capturing, "q4_gdn_commit_all_layers");
@@ -5047,7 +5370,7 @@ void q4_gdn_commit_all_layers_impl(const Q4GdnRoLayer* d_layers, int n_layers,
             cache.refs.push_back(h_layers[i].alpha);   cache.modes.push_back(gpu::metal::Access::R);
             cache.refs.push_back(h_layers[i].beta);    cache.modes.push_back(gpu::metal::Access::R);
         }
-        cache.src = d_layers;
+        cache.src = cache_key;
         cache.n = n_layers;
         cache.host_copy.assign(h_layers, h_layers + n_layers);
     }
@@ -5119,7 +5442,17 @@ void q4_gdn_commit_all_layers_impl(const Q4GdnRoLayer* d_layers, int n_layers,
 void q4_gdn_commit_all_layers(const Q4GdnRoLayer* d_layers, int n_layers,
                               int s_dim, int v_heads, int k_heads, int n_keep,
                               const Q4CommitPath* path, void* stream, bool state_bf16) {
-    q4_gdn_commit_all_layers_impl(d_layers, n_layers, s_dim, v_heads, k_heads, n_keep, path, stream,
+    if (n_layers <= 0 || n_keep <= 0) return;
+    const auto* h_layers = static_cast<const Q4GdnRoLayer*>(gpu::host_view(d_layers));
+    if (!h_layers) throw std::runtime_error("q4_gdn_commit_all_layers: d_layers has no Metal host_view");
+    q4_gdn_commit_all_layers_impl(h_layers, d_layers, n_layers, s_dim, v_heads, k_heads, n_keep, path, stream,
+                                  metal_gdn_commit_v2_enabled(), state_bf16);
+}
+
+void q4_gdn_commit_all_layers_host(const Q4GdnRoLayer* h_layers, int n_layers,
+                                   int s_dim, int v_heads, int k_heads, int n_keep,
+                                   const Q4CommitPath* path, void* stream, bool state_bf16) {
+    q4_gdn_commit_all_layers_impl(h_layers, nullptr, n_layers, s_dim, v_heads, k_heads, n_keep, path, stream,
                                   metal_gdn_commit_v2_enabled(), state_bf16);
 }
 
@@ -5127,7 +5460,10 @@ namespace metal_detail {
 void q4_gdn_commit_all_layers_v2_raw(const Q4GdnRoLayer* d_layers, int n_layers,
                                      int s_dim, int v_heads, int k_heads, int n_keep,
                                      const Q4CommitPath* path, void* stream, bool state_bf16) {
-    q4_gdn_commit_all_layers_impl(d_layers, n_layers, s_dim, v_heads, k_heads, n_keep, path, stream, true,
+    if (n_layers <= 0 || n_keep <= 0) return;
+    const auto* h_layers = static_cast<const Q4GdnRoLayer*>(gpu::host_view(d_layers));
+    if (!h_layers) throw std::runtime_error("q4_gdn_commit_all_layers_v2_raw: d_layers has no Metal host_view");
+    q4_gdn_commit_all_layers_impl(h_layers, d_layers, n_layers, s_dim, v_heads, k_heads, n_keep, path, stream, true,
                                   state_bf16);
 }
 }  // namespace metal_detail
@@ -5405,6 +5741,214 @@ void q4_tree_build_dense_sel(const PolyTreeSpec* d_tree, int32_t* sel_ids, int s
                              4ULL * size_t(rows), at ? 16ULL * size_t(rows) : 0ULL};
     run("q4_tree_build_dense_sel_kernel", a, stream, {uint32_t(rows), 1u, 1u}, 256u,
         {a.p, at ? 4u : 3u, true, nullptr, modes, sizes});
+}
+
+
+void q4_ple_conv_res_ro_tree16(const float* conv_in, const float* gated, const float* w_conv,
+                               const float* hist, float* ro_in, float* hidden,
+                               const PolyTreeSpec16* d_tree, int channels, int conv_k, int dil, int rows, void* stream) {
+    if (rows <= 0 || channels <= 0) return;
+    const int hlen = (conv_k - 1) * dil;
+    if (hlen <= 0 || hlen > 16 || rows > 16 || !d_tree)
+        throw std::invalid_argument("q4_ple_conv_res_ro_tree16: invalid shape");
+    Q4Args a;
+    a.p[0] = conv_in; a.p[1] = gated; a.p[2] = w_conv;
+    a.p[3] = hist; a.p[4] = ro_in; a.p[5] = hidden; a.p[6] = d_tree;
+    a.n[0] = channels; a.n[1] = conv_k; a.n[2] = dil; a.n[3] = rows;
+    const size_t rc_b = 4ULL * size_t(rows) * size_t(channels);
+    const gpu::metal::Access modes[7] = {
+        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+        gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::RW, gpu::metal::Access::R};
+    const size_t sizes[7] = {rc_b, rc_b, 4ULL * size_t(channels) * size_t(conv_k),
+                             4ULL * size_t(channels) * size_t(hlen), rc_b, rc_b, sizeof(PolyTreeSpec16)};
+    run("q4_ple_conv_res_ro_tree16_kernel", a, stream, {grid_div(size_t(channels), 256u), 1u, 1u}, 256u,
+        {a.p, 7u, true, nullptr, modes, sizes});
+}
+
+
+void q4_tree16_build_dense_sel(const PolyTreeSpec16* d_tree, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
+                               int64_t pos, int rows, void* stream, const long long* at) {
+    if (rows <= 0 || sel_cap <= 0) return;
+    if (rows > 16 || !d_tree || !sel_ids || !sel_count)
+        throw std::invalid_argument("q4_tree16_build_dense_sel: invalid args");
+    Q4Args a;
+    a.p[0] = d_tree; a.p[1] = sel_ids; a.p[2] = sel_count; a.p[3] = at;
+    a.pos = pos;
+    a.n[0] = sel_cap;
+    const gpu::metal::Access modes[4] = {
+        gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::W, gpu::metal::Access::R};
+    const size_t sizes[4] = {sizeof(PolyTreeSpec16), 4ULL * size_t(rows) * size_t(sel_cap),
+                             4ULL * size_t(rows), at ? 16ULL * size_t(rows) : 0ULL};
+    run("q4_tree16_build_dense_sel_kernel", a, stream, {uint32_t(rows), 1u, 1u}, 256u,
+        {a.p, at ? 4u : 3u, true, nullptr, modes, sizes});
+}
+
+
+void q4_tree16_idx_stash_pool(const float* idx_kraw, const float* w_k_norm, const float* idx_raw_ring,
+                              float* ro_kraw_dst, float* spec_pool_dst, const PolyTreeSpec16* d_tree,
+                              long long* tree_at_out, int idx_dim, int idx_block, int n_rot, float theta_scale,
+                              int64_t pos, int64_t turn0, int rows, float eps, void* stream,
+                              const long long* at) {
+    if (rows <= 0) return;
+    if (rows > 16 || !d_tree)
+        throw std::invalid_argument("q4_tree16_idx_stash_pool: invalid rows or null d_tree");
+    if (idx_dim <= 0 || idx_dim > 256 || (idx_dim & 31) != 0)
+        throw std::invalid_argument("q4_tree16_idx_stash_pool: idx_dim must be a multiple of 32 up to 256");
+    if (idx_block <= 0 || idx_block > 32)
+        throw std::invalid_argument("q4_tree16_idx_stash_pool: idx_block must be 1..32");
+    if (!idx_kraw || !ro_kraw_dst)
+        throw std::invalid_argument("q4_tree16_idx_stash_pool: idx_kraw and ro_kraw_dst must be non-null");
+    if (spec_pool_dst && (!w_k_norm || !idx_raw_ring))
+        throw std::invalid_argument("q4_tree16_idx_stash_pool: missing pooling buffers");
+
+    Q4Args a;
+    a.p[0] = idx_kraw;
+    a.p[1] = w_k_norm;
+    a.p[2] = idx_raw_ring;
+    a.p[3] = ro_kraw_dst;
+    a.p[4] = spec_pool_dst;
+    a.p[5] = d_tree;
+    a.p[6] = at;
+    a.p[7] = tree_at_out;
+    a.pos = pos;
+    a.turn0 = turn0;
+    a.n[0] = idx_dim;
+    a.n[1] = idx_block;
+    a.n[2] = n_rot;
+    a.n[3] = rows;
+    a.f[0] = theta_scale;
+    a.f[1] = eps;
+
+    const size_t kraw_b = 4ULL * size_t(rows) * size_t(idx_dim);
+    const void* refs[8]{};
+    gpu::metal::Access modes[8]{};
+    size_t sizes[8]{};
+    size_t nr = 0;
+    refs[nr] = idx_kraw;    modes[nr] = gpu::metal::Access::R; sizes[nr++] = kraw_b;
+    if (w_k_norm)      { refs[nr] = w_k_norm;      modes[nr] = gpu::metal::Access::R; sizes[nr++] = 4ULL * size_t(idx_dim); }
+    if (idx_raw_ring)  { refs[nr] = idx_raw_ring;  modes[nr] = gpu::metal::Access::R; sizes[nr++] = 4ULL * 32ULL * size_t(idx_dim); }
+    refs[nr] = ro_kraw_dst; modes[nr] = gpu::metal::Access::W; sizes[nr++] = kraw_b;
+    if (spec_pool_dst) { refs[nr] = spec_pool_dst; modes[nr] = gpu::metal::Access::W; sizes[nr++] = kraw_b; }
+    refs[nr] = d_tree;      modes[nr] = gpu::metal::Access::R; sizes[nr++] = sizeof(PolyTreeSpec16);
+    if (at)            { refs[nr] = at;            modes[nr] = gpu::metal::Access::R; sizes[nr++] = 16ULL * size_t(rows); }
+    if (tree_at_out)   { refs[nr] = tree_at_out;   modes[nr] = gpu::metal::Access::W; sizes[nr++] = 16ULL * size_t(rows); }
+
+    run("q4_tree16_idx_stash_pool_kernel", a, stream, {uint32_t(rows), 1u, 1u}, uint32_t(idx_dim),
+        {refs, nr, true, nullptr, modes, sizes});
+}
+
+
+void q4_tree16_qsa_score_spec(const float* idx_q, const float* spec_pool, void* score,
+                              const PolyTreeSpec16* d_tree, int score_stride, int max_blocks,
+                              int idx_heads, int idx_dim, int idx_block, int64_t pos, int rows,
+                              bool score_is_u16, void* stream, const long long* at) {
+    if (rows <= 0 || max_blocks <= 0) return;
+    if (rows > 16 || !idx_q || !spec_pool || !score || !d_tree)
+        throw std::invalid_argument("q4_tree16_qsa_score_spec: invalid args");
+    if (score_stride <= 0 || idx_heads <= 0 || idx_dim <= 0 || idx_block <= 0)
+        throw std::invalid_argument("q4_tree16_qsa_score_spec: invalid shape");
+
+    const bool aligned16 = (idx_dim == 128) &&
+                           (((uintptr_t(idx_q) | uintptr_t(spec_pool)) & 15u) == 0u);
+    Q4Args a;
+    a.p[0] = idx_q;
+    a.p[1] = spec_pool;
+    a.p[2] = score;
+    a.p[3] = d_tree;
+    a.p[4] = at;
+    a.pos = pos;
+    a.n[0] = score_stride;
+    a.n[1] = max_blocks;
+    a.n[2] = idx_heads;
+    a.n[3] = idx_dim;
+    a.n[4] = idx_block;
+    a.n[5] = aligned16 ? 1 : 0;
+    a.n[6] = rows;
+
+    const void* refs[5]{};
+    gpu::metal::Access modes[5]{};
+    size_t sizes[5]{};
+    size_t nr = 0;
+    refs[nr] = idx_q;     modes[nr] = gpu::metal::Access::R;  sizes[nr++] = 4ULL * size_t(rows) * size_t(idx_heads) * size_t(idx_dim);
+    refs[nr] = spec_pool; modes[nr] = gpu::metal::Access::R;  sizes[nr++] = 4ULL * size_t(rows) * size_t(idx_dim);
+    refs[nr] = score;     modes[nr] = gpu::metal::Access::RW; sizes[nr++] = (score_is_u16 ? 2ULL : 4ULL) * size_t(rows) * size_t(score_stride);
+    refs[nr] = d_tree;    modes[nr] = gpu::metal::Access::R;  sizes[nr++] = sizeof(PolyTreeSpec16);
+    if (at) { refs[nr] = at; modes[nr] = gpu::metal::Access::R; sizes[nr++] = 16ULL * size_t(rows); }
+
+    run(score_is_u16 ? "q4_tree16_qsa_score_spec_u16_kernel" : "q4_tree16_qsa_score_spec_f32_kernel",
+        a, stream, {uint32_t(rows), 1u, 1u}, 128u, {refs, nr, true, nullptr, modes, sizes});
+}
+
+
+void q4_tree16_remap_sel_ids(int32_t* sel_ids, int32_t* sel_count, const PolyTreeSpec16* d_tree,
+                             int sel_cap, int64_t pos, int rows, void* stream, const long long* at) {
+    if (rows <= 0 || sel_cap <= 0) return;
+    if (rows > 16 || !sel_ids || !sel_count || !d_tree)
+        throw std::invalid_argument("q4_tree16_remap_sel_ids: invalid args");
+
+    Q4Args a;
+    a.p[0] = sel_ids;
+    a.p[1] = sel_count;
+    a.p[2] = d_tree;
+    a.p[3] = at;
+    a.pos = pos;
+    a.n[0] = sel_cap;
+    a.n[1] = rows;
+
+    const void* refs[4]{};
+    gpu::metal::Access modes[4]{};
+    size_t sizes[4]{};
+    size_t nr = 0;
+    refs[nr] = sel_ids;   modes[nr] = gpu::metal::Access::RW; sizes[nr++] = 4ULL * size_t(rows) * size_t(sel_cap);
+    refs[nr] = sel_count; modes[nr] = gpu::metal::Access::RW; sizes[nr++] = 4ULL * size_t(rows);
+    refs[nr] = d_tree;    modes[nr] = gpu::metal::Access::R;  sizes[nr++] = sizeof(PolyTreeSpec16);
+    if (at) { refs[nr] = at; modes[nr] = gpu::metal::Access::R; sizes[nr++] = 16ULL * size_t(rows); }
+
+    run("q4_tree16_remap_sel_ids_kernel", a, stream, {uint32_t(rows), 1u, 1u}, 256u,
+        {refs, nr, true, nullptr, modes, sizes});
+}
+
+
+void q4_tree16_idx_commit(const float* ro_kraw_src, const float* w_k_norm, float* idx_raw_ring,
+                          void* idx_pool, bool pool_f16, int idx_dim, int idx_block, int n_rot,
+                          float theta_scale, float eps, int64_t pos0, int64_t turn0, int n_keep,
+                          Q4CommitPath path, void* stream, int32_t pfx_blocks) {
+    if (n_keep <= 0) return;
+    if (n_keep > 16)
+        throw std::invalid_argument("q4_tree16_idx_commit: n_keep must be <= 16");
+    if (idx_dim <= 0 || idx_dim > 256 || (idx_dim & 31) != 0)
+        throw std::invalid_argument("q4_tree16_idx_commit: idx_dim must be a multiple of 32 up to 256");
+    if (idx_block <= 0 || n_keep > 32 - idx_block)
+        throw std::invalid_argument("q4_tree16_idx_commit: requires idx_block >= 1 and n_keep <= 32 - idx_block");
+    if (pos0 < 0 || pfx_blocks < 0)
+        throw std::invalid_argument("q4_tree16_idx_commit: pos0 and pfx_blocks must be >= 0");
+    if (!ro_kraw_src || !w_k_norm || !idx_raw_ring || !idx_pool)
+        throw std::invalid_argument("q4_tree16_idx_commit: null buffer");
+
+    Q4Args a;
+    a.p[0] = ro_kraw_src;
+    a.p[1] = w_k_norm;
+    a.p[2] = idx_raw_ring;
+    a.p[3] = idx_pool;
+    a.pos = pos0;
+    a.turn0 = turn0;
+    pack_commit_path(&path, a.stride, a.kv_rs);
+    a.n[0] = idx_dim;
+    a.n[1] = idx_block;
+    a.n[2] = n_rot;
+    a.n[3] = n_keep;
+    a.pfx_blocks = pfx_blocks;
+    a.f[0] = theta_scale;
+    a.f[1] = eps;
+
+    const void* refs[4] = {ro_kraw_src, w_k_norm, idx_raw_ring, idx_pool};
+    const gpu::metal::Access modes[4] = {
+        gpu::metal::Access::R, gpu::metal::Access::R,
+        gpu::metal::Access::RW, gpu::metal::Access::RW};
+    const size_t sizes[4] = {0ULL, 4ULL * size_t(idx_dim), 4ULL * 32ULL * size_t(idx_dim), 0ULL};
+    run(pool_f16 ? "q4_tree16_idx_commit_f16_kernel" : "q4_tree16_idx_commit_kernel",
+        a, stream, {1u, 1u, 1u}, uint32_t(idx_dim),
+        {refs, 4u, true, nullptr, modes, sizes});
 }
 
 
@@ -6418,13 +6962,15 @@ void q4_ple_hist_commit_seqs_path(const Q4PleCommitPathItem* items, int n_items,
 void q4_kv_compact_seqs_path(const Q4KvCompactSeqItem* items, int n_items, int kv_mode,
                              int n_kv, int head_dim, size_t q8_rs, void* stream) {
     if (!items || n_items <= 0) return;
-    if (kv_mode != 0 && kv_mode != 1 && kv_mode != 3)
-        throw std::invalid_argument("q4_kv_compact_seqs_path: kv_mode must be 0, 1, or 3");
+    if (kv_mode != 0 && kv_mode != 1 && kv_mode != 2 && kv_mode != 3)
+        throw std::invalid_argument("q4_kv_compact_seqs_path: kv_mode must be 0, 1, 2, or 3");
     if (n_kv <= 0 || head_dim <= 0)
         throw std::invalid_argument("q4_kv_compact_seqs_path: n_kv and head_dim must be > 0");
     const size_t elems = size_t(n_kv) * size_t(head_dim);
     if ((kv_mode == 1 || kv_mode == 3) && (elems % 32u) != 0u)
         throw std::invalid_argument("q4_kv_compact_seqs_path: n_kv * head_dim must be divisible by 32 for Q8/Q4");
+    if (kv_mode == 2 && (head_dim % kKvNvfp4Group) != 0)
+        throw std::invalid_argument("q4_kv_compact_seqs_path: head_dim must be divisible by 16 for NVFP4");
     if (gpu::stream_capturing(static_cast<gpu::Stream>(stream))) {
         throw std::logic_error("q4_kv_compact_seqs_path: graph capture is not supported for host-staged commit ring");
     }
@@ -6493,8 +7039,9 @@ void q4_kv_compact_seqs_path(const Q4KvCompactSeqItem* items, int n_items, int k
     a.n[0] = kv_mode;
     a.n[1] = n_kv;
     a.n[2] = head_dim;
+    const size_t grid_elems = (kv_mode == 2) ? kv_nvfp4_bytes_per_row(n_kv, head_dim) : elems;
     run("q4_kv_compact_seqs_path_kernel", a, stream,
-        {grid_div(elems, 256u), uint32_t(n_items), 1u}, 256u,
+        {grid_div(grid_elems, 256u), uint32_t(n_items), 1u}, 256u,
         {ring.refs.data(), ring.refs.size(), true, nullptr, ring.modes.data(), nullptr});
 }
 
@@ -6835,10 +7382,16 @@ bool q4_qsa_score_v3_raw(const float* idx_q, const void* idx_pool, bool pool_f16
     return true;
 }
 
-bool q4_qsa_attend_v3_raw(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
-                          const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
-                          float* out, float* part_buf, size_t part_floats,
-                          int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream) {
+namespace {
+
+enum class QsaV3KvFmt { F16, Q8, Nvfp4 };
+
+bool q4_qsa_attend_v3_impl(const float* q, QsaV3KvFmt fmt,
+                           const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
+                           const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
+                           const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                           float* out, float* part_buf, size_t part_floats,
+                           int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream) {
     if (rows <= 0) return true;
     if (!q || !sel_ids || !sel_count || !out || sel_cap < 0 || n_kv <= 0 || n_head <= 0 || (n_head % n_kv) != 0) {
         return false;
@@ -6846,28 +7399,49 @@ bool q4_qsa_attend_v3_raw(const float* q, const uint16_t* keys, const uint16_t* 
     const int G = n_head / n_kv;
     if (dim != 256 || G < 1 || G > 8 || !gpu::metal::optimize()) return false;
     if (((uintptr_t(q) & 15u) != 0u) || ((uintptr_t(sel_ids) & 3u) != 0u)) return false;
-    const bool is_q8 = (kq8.codes != nullptr && vq8.codes != nullptr);
-    if (is_q8) {
-        if (!kq8.scales || !vq8.scales) return false;
+
+    const char* kv3 = nullptr;
+    uint64_t kv_b_per_row = 0ULL;
+    if (fmt == QsaV3KvFmt::Q8) {
+        if (!kq8.codes || !vq8.codes || !kq8.scales || !vq8.scales) return false;
         if ((((uintptr_t(kq8.codes) | uintptr_t(vq8.codes)) & 7u) != 0u) ||
             (((uintptr_t(kq8.scales) | uintptr_t(vq8.scales)) & 1u) != 0u)) {
             return false;
         }
+        if (!qsa_mpp_v3_ready()) return false;
+        kv3 = "q4_qsa_attend_batch_v3_mpp_q8_8";
+        if (ring == 0 && qsa_prefill_v3_fast_enabled() && qsa_mpp_v3_fast_ready()) {
+            kv3 = "q4_qsa_attend_batch_v3_mpp_q8_8_nopfx";
+        }
+        kv_b_per_row = 2ULL * uint64_t(sel_cap) * uint64_t(n_kv) * uint64_t(dim + dim / 16);
+    } else if (fmt == QsaV3KvFmt::Nvfp4) {
+        if (!k_nvfp4 || !v_nvfp4) return false;
+        if (((uintptr_t(k_nvfp4) | uintptr_t(v_nvfp4)) & 3u) != 0u) return false;
+        if (!qsa_mpp_v3_nvfp4_ready()) return false;
+        kv3 = "q4_qsa_attend_batch_v3_mpp_nvfp4_8";
+        if (ring == 0 && qsa_prefill_v3_fast_enabled() && qsa_mpp_v3_nvfp4_fast_ready()) {
+            kv3 = "q4_qsa_attend_batch_v3_mpp_nvfp4_8_nopfx";
+        }
+        kv_b_per_row = 2ULL * uint64_t(sel_cap) * uint64_t(n_kv) * uint64_t(kv_nvfp4_bytes_per_head(dim));
     } else {
         if (!keys || !vals) return false;
         if (((uintptr_t(keys) | uintptr_t(vals)) & 15u) != 0u) return false;
+        if (!qsa_mpp_v3_ready()) return false;
+        kv3 = "q4_qsa_attend_batch_v3_mpp_f16_8";
+        kv_b_per_row = 4ULL * uint64_t(sel_cap) * uint64_t(n_kv) * uint64_t(dim);
     }
-    if (!qsa_mpp_v3_ready()) return false;
 
     Q4Args a;
-    a.p[1] = is_q8 ? nullptr : keys;
-    a.p[2] = is_q8 ? nullptr : vals;
-    a.p[3] = is_q8 ? kq8.codes : nullptr;
-    a.p[4] = is_q8 ? kq8.scales : nullptr;
-    a.p[5] = is_q8 ? vq8.codes : nullptr;
-    a.p[6] = is_q8 ? vq8.scales : nullptr;
-    a.kv_rs = is_q8 ? (kq8.rs ? kq8.rs : size_t(n_kv) * size_t(dim)) : 0ULL;
-    a.v_rs = is_q8 ? (vq8.rs ? vq8.rs : size_t(n_kv) * size_t(dim)) : 0ULL;
+    a.p[1] = (fmt == QsaV3KvFmt::F16) ? static_cast<const void*>(keys)
+           : (fmt == QsaV3KvFmt::Nvfp4 ? static_cast<const void*>(k_nvfp4) : nullptr);
+    a.p[2] = (fmt == QsaV3KvFmt::F16) ? static_cast<const void*>(vals)
+           : (fmt == QsaV3KvFmt::Nvfp4 ? static_cast<const void*>(v_nvfp4) : nullptr);
+    a.p[3] = (fmt == QsaV3KvFmt::Q8) ? kq8.codes : nullptr;
+    a.p[4] = (fmt == QsaV3KvFmt::Q8) ? kq8.scales : nullptr;
+    a.p[5] = (fmt == QsaV3KvFmt::Q8) ? vq8.codes : nullptr;
+    a.p[6] = (fmt == QsaV3KvFmt::Q8) ? vq8.scales : nullptr;
+    a.kv_rs = (fmt == QsaV3KvFmt::Q8) ? (kq8.rs ? kq8.rs : size_t(n_kv) * size_t(dim)) : 0ULL;
+    a.v_rs = (fmt == QsaV3KvFmt::Q8) ? (vq8.rs ? vq8.rs : size_t(n_kv) * size_t(dim)) : 0ULL;
     a.n[0] = sel_cap;
     a.n[1] = 1;
     a.n[2] = dim;
@@ -6875,13 +7449,6 @@ bool q4_qsa_attend_v3_raw(const float* q, const uint16_t* keys, const uint16_t* 
     a.n[4] = n_kv;
     a.n[5] = ring;
     a.f[0] = scale;
-
-    const char* kv3 = is_q8 ? "q4_qsa_attend_batch_v3_mpp_q8_8" : "q4_qsa_attend_batch_v3_mpp_f16_8";
-    if (is_q8 && ring == 0 && qsa_prefill_v3_fast_enabled() && qsa_mpp_v3_fast_ready()) {
-        kv3 = "q4_qsa_attend_batch_v3_mpp_q8_8_nopfx";
-    }
-    const uint64_t kv_b_per_row = is_q8 ? (2ULL * uint64_t(sel_cap) * uint64_t(n_kv) * uint64_t(dim + dim / 16))
-                                        : (4ULL * uint64_t(sel_cap) * uint64_t(n_kv) * uint64_t(dim));
 
     constexpr int kPartChunkCap = 4096;
     constexpr int kStoreChunkCap = 256;
@@ -6954,6 +7521,26 @@ bool q4_qsa_attend_v3_raw(const float* q, const uint16_t* keys, const uint16_t* 
                     {ac.p, 14u, true, nullptr, m1, s1});
     }
     return true;
+}
+
+}  // namespace
+
+bool q4_qsa_attend_v3_raw(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
+                          const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                          float* out, float* part_buf, size_t part_floats,
+                          int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream) {
+    const QsaV3KvFmt fmt = (kq8.codes != nullptr && vq8.codes != nullptr) ? QsaV3KvFmt::Q8 : QsaV3KvFmt::F16;
+    return q4_qsa_attend_v3_impl(q, fmt, keys, vals, kq8, vq8, nullptr, nullptr, sel_ids, sel_cap, sel_count,
+                                 out, part_buf, part_floats, dim, n_head, n_kv, rows, scale, ring, stream);
+}
+
+bool q4_qsa_attend_v3_nvfp4_raw(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
+                                const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                                float* out, float* part_buf, size_t part_floats,
+                                int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream) {
+    return q4_qsa_attend_v3_impl(q, QsaV3KvFmt::Nvfp4, nullptr, nullptr, {}, {}, k_nvfp4, v_nvfp4,
+                                 sel_ids, sel_cap, sel_count, out, part_buf, part_floats,
+                                 dim, n_head, n_kv, rows, scale, ring, stream);
 }
 
 void set_qsa_prefill_v3_for_test(int mode) noexcept {
@@ -7292,7 +7879,8 @@ bool q4_qsa_decode_u16_supported(int score_stride, int max_blocks, int idx_heads
 
 bool q4_qsa_score_decode_u16(const float* idx_q, const uint16_t* idx_pool_f16, uint16_t* score_u16,
                              int score_stride, int max_blocks, int idx_heads, int idx_dim, int idx_block,
-                             int64_t pos, int rows, void* stream, const long long* at) {
+                             int64_t pos, int rows, void* stream, const long long* at,
+                             bool uniform_committed) {
     if (!q4_metal_qsa_decode_u16_enabled()) return false;
     if (rows < 1 || rows > 16 || max_blocks <= 16384 || score_stride < max_blocks || (score_stride & 7) != 0) {
         return false;
@@ -7300,7 +7888,7 @@ bool q4_qsa_score_decode_u16(const float* idx_q, const uint16_t* idx_pool_f16, u
     if (idx_heads != 4 || idx_dim != 128 || idx_block != 4) return false;
     return metal_detail::q4_qsa_decode_u16_score_raw(
         idx_q, idx_pool_f16, score_u16, score_stride, max_blocks, idx_heads, idx_dim, idx_block,
-        pos, rows, stream, at, /*uniform_committed=*/false);
+        pos, rows, stream, at, uniform_committed);
 }
 
 bool q4_qsa_topk_decode_u16(const uint16_t* score_u16, int score_stride, int32_t* sel_ids, int sel_cap,
@@ -7365,5 +7953,204 @@ bool q4_qsa_topk_v3_u16(const uint16_t* score_u16, int score_stride, int32_t* se
     run(kname, a, stream, {uint32_t(rows), 1u, 1u}, 256u, {refs, nr, true, nullptr, modes, sizes});
     return true;
 }
+
+
+// ---- Hybrid Metal file-backed host-KV 32-way set-associative block cache (--kv-block-cache) ----
+
+namespace {
+
+void launch_hk_unmark(const Q4HkScratch& S, int unmark_n, int miss_cap, void* stream) {
+    const int cap = std::min(std::max(miss_cap, 0), S.miss_cap);
+    const int clamped = std::min(std::max(unmark_n, 0), cap);
+    const uint32_t tg_size = (clamped == 0) ? 32u : 256u;
+    const uint32_t groups = (clamped == 0) ? 1u : grid_div(size_t(clamped), tg_size);
+    const size_t miss_b = 4ULL * size_t(S.miss_cap);
+    Q4Args a;
+    a.p[0] = S.mark;
+    a.p[1] = S.miss_blk;
+    a.p[2] = S.counters;
+    a.n[0] = cap;
+    a.n[1] = int(tg_size);
+    const gpu::metal::Access modes[3] = {
+        gpu::metal::Access::W, gpu::metal::Access::R, gpu::metal::Access::RW};
+    const size_t sizes[3] = {0ULL, miss_b, 64ULL};
+    run("q4_hk_unmark_kernel", a, stream, {groups, 1u, 1u}, tg_size,
+        {a.p, 3u, true, nullptr, modes, sizes});
+}
+
+}  // namespace
+
+int q4_hk_probe_claim(const int32_t* sel_ids, int sel_cap, const int32_t* sel_count, int rows, int32_t* out_ids,
+                      long long ring_lo, const long long* at, int n_call, int slack, int ring, int slots, int bypass,
+                      uint64_t* ent, const Q4HkScratch& S, void* stream, bool* overflow_out) {
+    if (overflow_out) *overflow_out = false;
+    if (rows <= 0) return 0;
+    if (sel_cap <= 0 || ring <= 0 || slots < 32 || (slots % 32) != 0 || bypass < 0 ||
+        !sel_ids || !sel_count || !out_ids || !ent || !S.mark || !S.miss_blk || !S.miss_slot || !S.counters) {
+        throw std::invalid_argument("q4_hk_probe_claim: invalid arguments or null buffers");
+    }
+    const int sets = slots / 32;
+    const int max_miss = rows * (sel_cap / 4 + 2);
+    if (max_miss > S.miss_cap) {
+        throw std::invalid_argument("q4_hk_probe_claim: more rows than scratch holds");
+    }
+    const int effective_miss_cap = std::min(S.miss_cap, max_miss);
+    const size_t ids_b = 4ULL * size_t(rows) * size_t(sel_cap);
+    const size_t cnt_b = 4ULL * size_t(rows);
+    const size_t ent_b = 8ULL * size_t(slots);
+    const size_t miss_b = 4ULL * size_t(S.miss_cap);
+
+    {
+        Q4Args a;
+        a.p[0] = sel_ids;
+        a.p[1] = sel_count;
+        a.p[2] = out_ids;
+        a.p[3] = ent;
+        a.p[4] = S.mark;
+        a.p[5] = S.miss_blk;
+        a.p[6] = S.counters;
+        a.p[7] = at;
+        a.pos = int64_t(ring_lo);
+        a.n[0] = sel_cap;
+        a.n[1] = n_call;
+        a.n[2] = slack;
+        a.n[3] = ring;
+        a.n[4] = sets;
+        a.n[5] = effective_miss_cap;
+        const gpu::metal::Access modes[8] = {
+            gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W,
+            gpu::metal::Access::RW, gpu::metal::Access::RW, gpu::metal::Access::W,
+            gpu::metal::Access::RW, gpu::metal::Access::R};
+        const size_t sizes[8] = {ids_b, cnt_b, ids_b, ent_b, 0ULL, miss_b, 64ULL, at ? 8ULL : 0ULL};
+        run("q4_hk_probe_kernel", a, stream, {grid_div(size_t(sel_cap), 256u), uint32_t(rows), 1u}, 256u,
+            {a.p, at ? 8u : 7u, true, nullptr, modes, sizes});
+    }
+    {
+        Q4Args a;
+        a.p[0] = ent;
+        a.p[1] = S.miss_blk;
+        a.p[2] = S.miss_slot;
+        a.p[3] = S.counters;
+        a.n[0] = slots;
+        a.n[1] = sets;
+        a.n[2] = bypass;
+        a.n[3] = effective_miss_cap;
+        const gpu::metal::Access modes[4] = {
+            gpu::metal::Access::RW, gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::RW};
+        const size_t sizes[4] = {ent_b, miss_b, miss_b, 64ULL};
+        run("q4_hk_claim_only_kernel", a, stream, {uint32_t(effective_miss_cap), 1u, 1u}, 32u,
+            {a.p, 4u, true, nullptr, modes, sizes});
+    }
+    const auto rc = gpu::stream_synchronize(static_cast<gpu::Stream>(stream));
+    if (rc != gpu::kSuccess) {
+        throw std::runtime_error(std::string("q4_hk_probe_claim: ") + gpu::error_string(rc));
+    }
+    const auto* counters = static_cast<const int32_t*>(gpu::host_view(S.counters));
+    if (!counters) {
+        throw std::runtime_error("q4_hk_probe_claim: missing Metal host_view for counters");
+    }
+    const uint32_t clk = uint32_t(counters[13]);
+    const int32_t* cur = counters + 4 * int(clk & 1u);
+    const int raw_miss = cur[0];
+    const int err = cur[2];
+    if (err != 0) {
+        // Leave mark[], next-parity counters, and ent[] (which may hold tags whose cold rows were never filled)
+        // clean so callers/tests can safely retry with a smaller slice or recover.
+        launch_hk_unmark(S, std::clamp(raw_miss, 0, effective_miss_cap), effective_miss_cap, stream);
+        q4_hk_clear(ent, slots, stream);
+        (void) gpu::stream_synchronize(static_cast<gpu::Stream>(stream));
+        if (overflow_out && (err == 2 || err == 3)) {
+            *overflow_out = true;
+            return -1;
+        }
+        if (err == 1) {
+            throw std::runtime_error("q4_hk_probe_claim: distinct missed blocks (" + std::to_string(raw_miss) +
+                                     ") exceeded miss_cap (" + std::to_string(effective_miss_cap) + ")");
+        }
+        if (err == 2) {
+            throw std::runtime_error("q4_hk_probe_claim: bypass slots exhausted (" + std::to_string(cur[1]) +
+                                     " > bypass " + std::to_string(bypass) + ")");
+        }
+        throw std::runtime_error("q4_hk_probe_claim: claim contention exceeded 64 retries");
+    }
+    return raw_miss;
+}
+
+void q4_hk_resolve_unmark(const int32_t* sel_ids, int sel_cap, const int32_t* sel_count, int rows, int32_t* out_ids,
+                          int ring, const Q4HkScratch& S, void* stream, int n_miss) {
+    if (rows <= 0) return;
+    if (sel_cap <= 0 || ring <= 0 || !sel_ids || !sel_count || !out_ids ||
+        !S.mark || !S.miss_blk || !S.miss_slot || !S.counters) {
+        throw std::invalid_argument("q4_hk_resolve_unmark: invalid arguments or null buffers");
+    }
+    const int max_miss = rows * (sel_cap / 4 + 2);
+    const int effective_miss_cap = std::min(S.miss_cap, max_miss);
+    if (n_miss != 0) {
+        const size_t ids_b = 4ULL * size_t(rows) * size_t(sel_cap);
+        const size_t cnt_b = 4ULL * size_t(rows);
+        const size_t miss_b = 4ULL * size_t(S.miss_cap);
+        Q4Args a;
+        a.p[0] = sel_ids;
+        a.p[1] = sel_count;
+        a.p[2] = out_ids;
+        a.p[3] = S.mark;
+        a.p[4] = S.miss_slot;
+        a.n[0] = sel_cap;
+        a.n[1] = ring;
+        const gpu::metal::Access modes[5] = {
+            gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::RW,
+            gpu::metal::Access::R, gpu::metal::Access::R};
+        const size_t sizes[5] = {ids_b, cnt_b, ids_b, 0ULL, miss_b};
+        run("q4_hk_resolve_kernel", a, stream, {grid_div(size_t(sel_cap), 256u), uint32_t(rows), 1u}, 256u,
+            {a.p, 5u, true, nullptr, modes, sizes});
+    }
+    launch_hk_unmark(S, n_miss >= 0 ? std::min(n_miss, effective_miss_cap) : effective_miss_cap, effective_miss_cap,
+                     stream);
+}
+
+void q4_hk_reset_counters(const Q4HkScratch& S, void* stream) {
+    if (!S.counters) return;
+    Q4Args a;
+    a.p[0] = S.counters;
+    const gpu::metal::Access modes[1] = {gpu::metal::Access::W};
+    const size_t sizes[1] = {64ULL};
+    run("q4_hk_reset_kernel", a, stream, {1u, 1u, 1u}, 16u,
+        {a.p, 1u, true, nullptr, modes, sizes});
+}
+
+void q4_hk_totals(const Q4HkScratch& S, unsigned long long* misses, unsigned long long* bypassed,
+                  unsigned long long* calls) {
+    if (!S.counters) {
+        if (misses) *misses = 0;
+        if (bypassed) *bypassed = 0;
+        if (calls) *calls = 0;
+        return;
+    }
+    const auto rc = gpu::device_synchronize();
+    if (rc != gpu::kSuccess) {
+        throw std::runtime_error(std::string("q4_hk_totals: ") + gpu::error_string(rc));
+    }
+    const auto* c = static_cast<const int32_t*>(gpu::host_view(S.counters));
+    if (!c) {
+        throw std::runtime_error("q4_hk_totals: missing Metal host_view for counters");
+    }
+    uint64_t m = 0, b = 0, cl = 0;
+    std::memcpy(&m, c + 8, sizeof(m));
+    std::memcpy(&b, c + 10, sizeof(b));
+    std::memcpy(&cl, c + 14, sizeof(cl));
+    if (misses) *misses = m;
+    if (bypassed) *bypassed = b;
+    if (calls) *calls = cl;
+}
+
+void q4_hk_clear(uint64_t* ent, int slots, void* stream) {
+    if (!ent || slots <= 0) return;
+    const auto rc = gpu::memset_async(ent, 0, size_t(slots) * sizeof(uint64_t), static_cast<gpu::Stream>(stream));
+    if (rc != gpu::kSuccess) {
+        throw std::runtime_error(std::string("q4_hk_clear: ") + gpu::error_string(rc));
+    }
+}
+
+bool q4_hk_supported() { return true; }
 
 }  // namespace strata::poly

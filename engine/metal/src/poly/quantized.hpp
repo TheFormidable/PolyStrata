@@ -96,6 +96,11 @@ int metal_q8_fast_mode() noexcept;
 /// M5 decode fast-path toggle (STRATA_METAL_M5_DECODE, unset = is_apple10()) and test override (-1/0/1).
 bool metal_m5_decode_enabled();
 void set_m5_decode_for_test(int mode) noexcept;
+/// Specialized multi-row IQ4_XS decode kernels (STRATA_METAL_IQ4XS_FAST, unset = Apple10 && > 24 GiB,
+/// or verified Apple9 tiers with autotune ON: apple9-m4-16g or apple9-m3-24g)
+/// and test override (-1 = env/auto, 0 = off, 1 = on).
+bool metal_iq4xs_fast_enabled();
+void set_iq4xs_fast_for_test(int mode) noexcept;
 /// Opt-in Apple10 Metal 4 prefill acceleration (STRATA_METAL_PREFILL_A10, default 0).
 /// Gated on hw_topo().is_apple10 && gpu::metal::optimize() (unless test force_non_a10 is set).
 bool metal_prefill_a10_enabled() noexcept;
@@ -170,6 +175,12 @@ size_t dq_store_retired_bytes() noexcept;
 /// no active RAII lease is held, and the calling stream is not capturing. Synchronizes before freeing
 /// and invalidates DenseI8XCache under the store lock.
 void dq_store_release_uncaptured(void* s) noexcept;
+/// Whether end_read() / dq_cache_free() should release uncaptured DqStore scratch
+/// (STRATA_METAL_DQ_STORE_RELEASE: 0 disables, 1 enables, unset defaults ON on <= 18 GiB unified memory
+/// and keeps the #955 Apple10/splitk/GR-i8 condition everywhere else).
+bool dq_store_release_on_end_read_enabled() noexcept;
+/// Test-only override for STRATA_METAL_DQ_STORE_RELEASE: -1 = read env, 0 = force off, 1 = force on.
+void set_dq_store_release_for_test(int mode) noexcept;
 /// Test-only hook to clear DqStore's sticky capture pin after isolated capture-pin unit tests.
 void dq_store_reset_capture_pin_for_test() noexcept;
 /// Thread-local RAII guard to keep Mmq::mul() on FP16 even when STRATA_METAL_DENSE_I8 is active
@@ -180,6 +191,15 @@ struct ScopedSuppressDenseI8 {
     ~ScopedSuppressDenseI8() noexcept;
     ScopedSuppressDenseI8(const ScopedSuppressDenseI8&) = delete;
     ScopedSuppressDenseI8& operator=(const ScopedSuppressDenseI8&) = delete;
+};
+/// Thread-local RAII guard to exclude mutable/reused expert slabs from PersistentWCache
+/// (still allowing LayerDqCache / dq_store fallback).
+struct ScopedSuppressPersistentWCache {
+    bool prev = false;
+    explicit ScopedSuppressPersistentWCache(bool suppress = true) noexcept;
+    ~ScopedSuppressPersistentWCache() noexcept;
+    ScopedSuppressPersistentWCache(const ScopedSuppressPersistentWCache&) = delete;
+    ScopedSuppressPersistentWCache& operator=(const ScopedSuppressPersistentWCache&) = delete;
 };
 /// Whether SameX should assign epochs for INT8 reuse on this device.
 bool dense_i8_x_cache_active() noexcept;
@@ -242,6 +262,21 @@ struct DqCacheStats {
 };
 DqCacheStats dq_cache_stats();
 void dq_cache_reset_stats();
+/// Opt-in persistent cross-step dense INT8 W_i8 dequant cache (STRATA_METAL_DENSE_I8_WCACHE=1,
+/// gated on Apple10 && host_ram_bytes >= 96 GiB; STRATA_METAL_DENSE_I8_WCACHE_MIB in [64, 8192], default 2048).
+bool metal_dense_i8_wcache_enabled() noexcept;
+/// Override for tests: -1 = env default, 0 = off, 1 = on (still subject to hardware gate).
+void metal_dense_i8_wcache_set_override(int v) noexcept;
+/// Invalidate any cached W_i8 entries whose source weight range overlaps [base, base + bytes).
+/// O(1) atomic fast-path no-op when inactive/empty.
+void metal_dense_i8_wcache_invalidate_range(const void* base, size_t bytes) noexcept;
+/// Clear all cached W_i8 entries and reset arena cursor. O(1) atomic fast-path no-op when inactive/empty.
+void metal_dense_i8_wcache_clear() noexcept;
+/// Drop all cached W_i8 entries owned by `stream`; if cache becomes empty, free the arena and reset state.
+/// O(1) atomic fast-path no-op when inactive and no arena is allocated.
+void metal_dense_i8_wcache_release_stream(void* stream) noexcept;
+DqCacheStats metal_dense_i8_wcache_stats();
+void metal_dense_i8_wcache_reset_stats() noexcept;
 void prewarm_gdn_mpp();
 void prewarm_qsa_mpp();
 void prewarm_gr_mpp();

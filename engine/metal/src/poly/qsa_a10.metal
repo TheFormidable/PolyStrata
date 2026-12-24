@@ -9,6 +9,21 @@ constant float kQsaLog2E   = 1.4426950408889634f;
 constant float kQsaLn2     = 0.6931471805599453f;
 constant float kQsaHalfMax = 65504.0f;
 
+// Pure register ALU NVFP4-G16 decode helpers (bit-exact with engine/metal/src/poly/qsa_mpp.metal).
+inline half qsa_a10_nvfp4_ue4m3_to_half(uchar c) {
+    const ushort bits = (c < 0x7Fu) ? ushort(uint(c) << 7u) : ushort(0u);
+    return as_type<half>(bits) * half(0x1.0p+8f);
+}
+
+inline half4 qsa_a10_nvfp4_unpack4_half(uint p16, half sc) {
+    const ushort4 bits = ushort4(
+        ((p16 & 8u) << 12u) | ((p16 & 7u) << 9u),
+        ((p16 & 0x80u) << 8u) | ((p16 & 0x70u) << 5u),
+        ((p16 & 0x800u) << 4u) | ((p16 & 0x700u) << 1u),
+        (p16 & 0x8000u) | ((p16 & 0x7000u) >> 3u));
+    return (as_type<half4>(bits) * half(0x1.0p+14f)) * sc;
+}
+
 struct QsaA10SplitArgs {
     device const void* q;
     device const void* k_data;
@@ -55,6 +70,33 @@ struct QsaA10SeqsSplitArgs {
 };
 static_assert(sizeof(QsaA10SeqsSplitArgs) == 1112, "QsaA10SeqsSplitArgs size mismatch");
 
+struct QsaA10SeqsCowSplitArgs {
+    device const void* q;
+    device const void* sel_ids;
+    device const void* sel_count;
+    device void*       part_acc;
+    device void*       part_m;
+    device void*       part_l;
+    device const void* k_data[32];
+    device const void* k_scales[32];
+    device const void* v_data[32];
+    device const void* v_scales[32];
+    device const void* pfx_k_data[32];
+    device const void* pfx_k_scales[32];
+    device const void* pfx_v_data[32];
+    device const void* pfx_v_scales[32];
+    ulong              k_cs;
+    ulong              v_cs;
+    int                pfx_len[32];
+    int                sel_cap;
+    int                n_splits;
+    int                n_head;
+    int                n_kv;
+    int                rows;
+    float              scale;
+};
+static_assert(sizeof(QsaA10SeqsCowSplitArgs) == 2264, "QsaA10SeqsCowSplitArgs size mismatch");
+
 struct QsaA10MergeArgs {
     device const void* part_acc;
     device const void* part_m;
@@ -93,8 +135,9 @@ inline void qsa_a10_q8_put(device uchar* row_q, int elem_idx, float xi) {
 }
 
 // Shared 0-TGSM 0-barrier split-attend core for dim == 256, G in [1, 16].
+// KV_FMT: 0 = F16, 1 = Q8_0, 2 = NVFP4-G16 (144 B/head at dim == 256).
 // Grid: {rows, n_kv, n_splits}, Threads: {32 * n_gqa, 1, 1}, n_gqa = (G + 3) / 4.
-template <bool IS_Q8, bool FULL4, bool HAS_RING, bool FAST_EXP = false>
+template <int KV_FMT, bool FULL4, bool HAS_RING, bool FAST_EXP = false, bool HAS_COW = false>
 inline void q4_qsa_a10_attend_split_core(
     device const float* q_ptr,
     device const void*  k_data,
@@ -108,7 +151,12 @@ inline void q4_qsa_a10_attend_split_core(
     device float*       part_l,
     ulong k_cs, ulong v_cs,
     int sel_cap, int n_splits, int n_head, int n_kv, int rows, int ring, float scale,
-    uint3 group, uint tid)
+    uint3 group, uint tid,
+    device const void*  pfx_k_data   = nullptr,
+    device const void*  pfx_k_scales = nullptr,
+    device const void*  pfx_v_data   = nullptr,
+    device const void*  pfx_v_scales = nullptr,
+    int pfx_len = 0)
 {
     const int qi       = int(group.x);
     const int kvh      = int(group.y);
@@ -179,18 +227,24 @@ inline void q4_qsa_a10_attend_split_core(
     const float scale_log2e = scale * kQsaLog2E;
     const ulong sel_row     = ulong(qi) * ulong(sel_cap);
 
-    device const uchar* kc    = static_cast<device const uchar*>(k_data);
-    device const half*  ks    = static_cast<device const half*>(k_scales);
-    device const uchar* vc    = static_cast<device const uchar*>(v_data);
-    device const half*  vs    = static_cast<device const half*>(v_scales);
-    device const half*  k_f16 = static_cast<device const half*>(k_data);
-    device const half*  v_f16 = static_cast<device const half*>(v_data);
+    device const uchar* kc     = static_cast<device const uchar*>(k_data);
+    device const half*  ks     = static_cast<device const half*>(k_scales);
+    device const uchar* vc     = static_cast<device const uchar*>(v_data);
+    device const half*  vs     = static_cast<device const half*>(v_scales);
+    device const half*  k_f16  = static_cast<device const half*>(k_data);
+    device const half*  v_f16  = static_cast<device const half*>(v_data);
+    device const uchar* pfx_kc = HAS_COW ? static_cast<device const uchar*>(pfx_k_data) : kc;
+    device const half*  pfx_ks = HAS_COW ? static_cast<device const half*>(pfx_k_scales) : ks;
+    device const uchar* pfx_vc = HAS_COW ? static_cast<device const uchar*>(pfx_v_data) : vc;
+    device const half*  pfx_vs = HAS_COW ? static_cast<device const half*>(pfx_v_scales) : vs;
 
-    const ulong k_ss          = k_cs >> 5;
-    const ulong v_ss          = v_cs >> 5;
-    const ulong kv_head_off   = ulong(kvh) * 256ul;
-    const ulong kvs_head_off  = ulong(kvh) * 8ul;
-    const ulong kv_f16_stride = ulong(n_kv) * 256ul;
+    const ulong k_ss            = k_cs >> 5;
+    const ulong v_ss            = v_cs >> 5;
+    const ulong kv_head_off     = ulong(kvh) * 256ul;
+    const ulong kvs_head_off    = ulong(kvh) * 8ul;
+    const ulong kv_f16_stride   = ulong(n_kv) * 256ul;
+    const ulong kv_nv4_head_off = ulong(kvh) * 144ul;
+    const uint  nv4_sb          = lane >> 1u;
 
     // Main K_BLK = 4 software-pipelined loop.
     int c = c_lo;
@@ -208,24 +262,62 @@ inline void q4_qsa_a10_attend_split_core(
         // 1. Issue all 4 K loads back-to-back.
         uint2 kw[4];
         half  ksc[4];
+        uint  knv[4];
+        uchar knvs[4];
         half4 kh0[4];
         half4 kh1[4];
+        bool  in_pfx_arr[4];
+        ulong row_arr[4];
 #pragma clang loop unroll(full)
         for (int b = 0; b < 4; ++b) {
             if (cell[b] >= 0) {
-                const ulong row = ulong(cell[b]);
-                if (IS_Q8) {
-                    kw[b]  = *reinterpret_cast<device const uint2*>(kc + row * k_cs + kv_head_off + ulong(d0));
-                    ksc[b] = ks[row * k_ss + kvs_head_off + ulong(sb)];
+                if (HAS_COW && (KV_FMT == 1 || KV_FMT == 2)) {
+                    const bool  in_pfx = (pfx_len > 0 && cell[b] < pfx_len);
+                    const ulong row    = ulong(in_pfx ? cell[b] : (cell[b] - pfx_len));
+                    in_pfx_arr[b] = in_pfx;
+                    row_arr[b]    = row;
+                    if (KV_FMT == 1) {
+                        device const uchar* kc_seg = in_pfx ? pfx_kc : kc;
+                        device const half*  ks_seg = in_pfx ? pfx_ks : ks;
+                        kw[b]  = *reinterpret_cast<device const uint2*>(kc_seg + row * k_cs + kv_head_off + ulong(d0));
+                        ksc[b] = ks_seg[row * k_ss + kvs_head_off + ulong(sb)];
+                    } else {
+                        device const uchar* kc_seg = in_pfx ? pfx_kc : kc;
+                        if (kc_seg != nullptr) {
+                            device const uchar* kp = kc_seg + row * k_cs + kv_nv4_head_off;
+                            knv[b]  = *reinterpret_cast<device const uint*>(kp + ulong(lane * 4u));
+                            knvs[b] = kp[128ul + ulong(nv4_sb)];
+                        } else {
+                            knv[b]  = 0u;
+                            knvs[b] = uchar(0u);
+                        }
+                    }
                 } else {
-                    device const half* kp = k_f16 + row * kv_f16_stride + kv_head_off + ulong(d0);
-                    kh0[b] = *reinterpret_cast<device const half4*>(kp);
-                    kh1[b] = *reinterpret_cast<device const half4*>(kp + 4);
+                    const ulong row = ulong(cell[b]);
+                    in_pfx_arr[b] = false;
+                    row_arr[b]    = row;
+                    if (KV_FMT == 1) {
+                        kw[b]  = *reinterpret_cast<device const uint2*>(kc + row * k_cs + kv_head_off + ulong(d0));
+                        ksc[b] = ks[row * k_ss + kvs_head_off + ulong(sb)];
+                    } else if (KV_FMT == 2) {
+                        device const uchar* kp = kc + row * k_cs + kv_nv4_head_off;
+                        knv[b]  = *reinterpret_cast<device const uint*>(kp + ulong(lane * 4u));
+                        knvs[b] = kp[128ul + ulong(nv4_sb)];
+                    } else {
+                        device const half* kp = k_f16 + row * kv_f16_stride + kv_head_off + ulong(d0);
+                        kh0[b] = *reinterpret_cast<device const half4*>(kp);
+                        kh1[b] = *reinterpret_cast<device const half4*>(kp + 4);
+                    }
                 }
             } else {
-                if (IS_Q8) {
+                in_pfx_arr[b] = false;
+                row_arr[b]    = 0ul;
+                if (KV_FMT == 1) {
                     kw[b]  = uint2(0u);
                     ksc[b] = half(0.0h);
+                } else if (KV_FMT == 2) {
+                    knv[b]  = 0u;
+                    knvs[b] = uchar(0u);
                 } else {
                     kh0[b] = half4(0.0h);
                     kh1[b] = half4(0.0h);
@@ -233,17 +325,21 @@ inline void q4_qsa_a10_attend_split_core(
             }
         }
 
-        // 2. QK dot in FP32 with factored Q8_0 scale (convert K once across all 4 heads).
+        // 2. QK dot in FP32 with factored block scale (decode K once across all 4 heads).
         float s[4][4];
 #pragma clang loop unroll(full)
         for (int b = 0; b < 4; ++b) {
             if (cell[b] >= 0) {
                 float4 k0, k1;
                 float ks_f = 1.0f;
-                if (IS_Q8) {
+                if (KV_FMT == 1) {
                     k0   = float4(as_type<char4>(kw[b].x));
                     k1   = float4(as_type<char4>(kw[b].y));
                     ks_f = float(ksc[b]);
+                } else if (KV_FMT == 2) {
+                    k0   = float4(qsa_a10_nvfp4_unpack4_half(knv[b] & 0xFFFFu, half(1.0h)));
+                    k1   = float4(qsa_a10_nvfp4_unpack4_half(knv[b] >> 16u, half(1.0h)));
+                    ks_f = float(qsa_a10_nvfp4_ue4m3_to_half(knvs[b]));
                 } else {
                     k0 = float4(kh0[b]);
                     k1 = float4(kh1[b]);
@@ -252,7 +348,7 @@ inline void q4_qsa_a10_attend_split_core(
                 for (int hp = 0; hp < 4; ++hp) {
                     if (FULL4 || hp < h_cnt) {
                         float d = dot(float4(q0_h[hp]), k0) + dot(float4(q1_h[hp]), k1);
-                        if (IS_Q8) d *= ks_f;
+                        if (KV_FMT != 0) d *= ks_f;
                         s[b][hp] = simd_sum(d) * scale_log2e;
                     }
                 }
@@ -269,24 +365,53 @@ inline void q4_qsa_a10_attend_split_core(
         // 3. Issue all 4 V loads BEFORE softmax exp2 to hide V latency.
         uint2 vw[4];
         half  vsc[4];
+        uint  vnv[4];
+        uchar vnvs[4];
         half4 vh0[4];
         half4 vh1[4];
 #pragma clang loop unroll(full)
         for (int b = 0; b < 4; ++b) {
             if (cell[b] >= 0) {
-                const ulong row = ulong(cell[b]);
-                if (IS_Q8) {
-                    vw[b]  = *reinterpret_cast<device const uint2*>(vc + row * v_cs + kv_head_off + ulong(d0));
-                    vsc[b] = vs[row * v_ss + kvs_head_off + ulong(sb)];
+                if (HAS_COW && (KV_FMT == 1 || KV_FMT == 2)) {
+                    const ulong row = row_arr[b];
+                    if (KV_FMT == 1) {
+                        device const uchar* vc_seg = in_pfx_arr[b] ? pfx_vc : vc;
+                        device const half*  vs_seg = in_pfx_arr[b] ? pfx_vs : vs;
+                        vw[b]  = *reinterpret_cast<device const uint2*>(vc_seg + row * v_cs + kv_head_off + ulong(d0));
+                        vsc[b] = vs_seg[row * v_ss + kvs_head_off + ulong(sb)];
+                    } else {
+                        device const uchar* vc_seg = in_pfx_arr[b] ? pfx_vc : vc;
+                        if (vc_seg != nullptr) {
+                            device const uchar* vp = vc_seg + row * v_cs + kv_nv4_head_off;
+                            vnv[b]  = *reinterpret_cast<device const uint*>(vp + ulong(lane * 4u));
+                            vnvs[b] = vp[128ul + ulong(nv4_sb)];
+                        } else {
+                            vnv[b]  = 0u;
+                            vnvs[b] = uchar(0u);
+                        }
+                    }
                 } else {
-                    device const half* vp = v_f16 + row * kv_f16_stride + kv_head_off + ulong(d0);
-                    vh0[b] = *reinterpret_cast<device const half4*>(vp);
-                    vh1[b] = *reinterpret_cast<device const half4*>(vp + 4);
+                    const ulong row = ulong(cell[b]);
+                    if (KV_FMT == 1) {
+                        vw[b]  = *reinterpret_cast<device const uint2*>(vc + row * v_cs + kv_head_off + ulong(d0));
+                        vsc[b] = vs[row * v_ss + kvs_head_off + ulong(sb)];
+                    } else if (KV_FMT == 2) {
+                        device const uchar* vp = vc + row * v_cs + kv_nv4_head_off;
+                        vnv[b]  = *reinterpret_cast<device const uint*>(vp + ulong(lane * 4u));
+                        vnvs[b] = vp[128ul + ulong(nv4_sb)];
+                    } else {
+                        device const half* vp = v_f16 + row * kv_f16_stride + kv_head_off + ulong(d0);
+                        vh0[b] = *reinterpret_cast<device const half4*>(vp);
+                        vh1[b] = *reinterpret_cast<device const half4*>(vp + 4);
+                    }
                 }
             } else {
-                if (IS_Q8) {
+                if (KV_FMT == 1) {
                     vw[b]  = uint2(0u);
                     vsc[b] = half(0.0h);
+                } else if (KV_FMT == 2) {
+                    vnv[b]  = 0u;
+                    vnvs[b] = uchar(0u);
                 } else {
                     vh0[b] = half4(0.0h);
                     vh1[b] = half4(0.0h);
@@ -327,16 +452,20 @@ inline void q4_qsa_a10_attend_split_core(
             }
         }
 
-        // 5. PV accumulate with factored V scale (convert V once across all 4 heads).
+        // 5. PV accumulate with factored V scale (decode V once across all 4 heads).
 #pragma clang loop unroll(full)
         for (int b = 0; b < 4; ++b) {
             if (cell[b] >= 0) {
                 float4 v0, v1;
                 float vs_f = 1.0f;
-                if (IS_Q8) {
+                if (KV_FMT == 1) {
                     v0   = float4(as_type<char4>(vw[b].x));
                     v1   = float4(as_type<char4>(vw[b].y));
                     vs_f = float(vsc[b]);
+                } else if (KV_FMT == 2) {
+                    v0   = float4(qsa_a10_nvfp4_unpack4_half(vnv[b] & 0xFFFFu, half(1.0h)));
+                    v1   = float4(qsa_a10_nvfp4_unpack4_half(vnv[b] >> 16u, half(1.0h)));
+                    vs_f = float(qsa_a10_nvfp4_ue4m3_to_half(vnvs[b]));
                 } else {
                     v0 = float4(vh0[b]);
                     v1 = float4(vh1[b]);
@@ -344,7 +473,7 @@ inline void q4_qsa_a10_attend_split_core(
 #pragma clang loop unroll(full)
                 for (int hp = 0; hp < 4; ++hp) {
                     if (FULL4 || hp < h_cnt) {
-                        const float wv = IS_Q8 ? (s[b][hp] * vs_f) : s[b][hp];
+                        const float wv = (KV_FMT != 0) ? (s[b][hp] * vs_f) : s[b][hp];
                         acc0[hp] = fma(wv, v0, acc0[hp]);
                         acc1[hp] = fma(wv, v1, acc1[hp]);
                     }
@@ -358,33 +487,88 @@ inline void q4_qsa_a10_attend_split_core(
         int cid = sel_ids[sel_row + ulong(c)];
         if (cid < 0) continue;
         if (HAS_RING && ring > 0) cid %= ring;
-        const ulong row = ulong(cid);
 
         float4 k0, k1, v0, v1;
         float ks_f = 1.0f, vs_f = 1.0f;
-        if (IS_Q8) {
-            const uint2 kw = *reinterpret_cast<device const uint2*>(kc + row * k_cs + kv_head_off + ulong(d0));
-            ks_f = float(ks[row * k_ss + kvs_head_off + ulong(sb)]);
-            k0   = float4(as_type<char4>(kw.x));
-            k1   = float4(as_type<char4>(kw.y));
-            const uint2 vw = *reinterpret_cast<device const uint2*>(vc + row * v_cs + kv_head_off + ulong(d0));
-            vs_f = float(vs[row * v_ss + kvs_head_off + ulong(sb)]);
-            v0   = float4(as_type<char4>(vw.x));
-            v1   = float4(as_type<char4>(vw.y));
+        if (HAS_COW && (KV_FMT == 1 || KV_FMT == 2)) {
+            const bool  in_pfx = (pfx_len > 0 && cid < pfx_len);
+            const ulong row    = ulong(in_pfx ? cid : (cid - pfx_len));
+            if (KV_FMT == 1) {
+                device const uchar* kc_seg = in_pfx ? pfx_kc : kc;
+                device const half*  ks_seg = in_pfx ? pfx_ks : ks;
+                device const uchar* vc_seg = in_pfx ? pfx_vc : vc;
+                device const half*  vs_seg = in_pfx ? pfx_vs : vs;
+                const uint2 kw = *reinterpret_cast<device const uint2*>(kc_seg + row * k_cs + kv_head_off + ulong(d0));
+                ks_f = float(ks_seg[row * k_ss + kvs_head_off + ulong(sb)]);
+                k0   = float4(as_type<char4>(kw.x));
+                k1   = float4(as_type<char4>(kw.y));
+                const uint2 vw = *reinterpret_cast<device const uint2*>(vc_seg + row * v_cs + kv_head_off + ulong(d0));
+                vs_f = float(vs_seg[row * v_ss + kvs_head_off + ulong(sb)]);
+                v0   = float4(as_type<char4>(vw.x));
+                v1   = float4(as_type<char4>(vw.y));
+            } else {
+                device const uchar* kc_seg = in_pfx ? pfx_kc : kc;
+                if (kc_seg != nullptr) {
+                    device const uchar* kp = kc_seg + row * k_cs + kv_nv4_head_off;
+                    const uint kw = *reinterpret_cast<device const uint*>(kp + ulong(lane * 4u));
+                    ks_f = float(qsa_a10_nvfp4_ue4m3_to_half(kp[128ul + ulong(nv4_sb)]));
+                    k0   = float4(qsa_a10_nvfp4_unpack4_half(kw & 0xFFFFu, half(1.0h)));
+                    k1   = float4(qsa_a10_nvfp4_unpack4_half(kw >> 16u, half(1.0h)));
+                } else {
+                    ks_f = 0.0f;
+                    k0   = float4(0.0f);
+                    k1   = float4(0.0f);
+                }
+                device const uchar* vc_seg = in_pfx ? pfx_vc : vc;
+                if (vc_seg != nullptr) {
+                    device const uchar* vp = vc_seg + row * v_cs + kv_nv4_head_off;
+                    const uint vw = *reinterpret_cast<device const uint*>(vp + ulong(lane * 4u));
+                    vs_f = float(qsa_a10_nvfp4_ue4m3_to_half(vp[128ul + ulong(nv4_sb)]));
+                    v0   = float4(qsa_a10_nvfp4_unpack4_half(vw & 0xFFFFu, half(1.0h)));
+                    v1   = float4(qsa_a10_nvfp4_unpack4_half(vw >> 16u, half(1.0h)));
+                } else {
+                    vs_f = 0.0f;
+                    v0   = float4(0.0f);
+                    v1   = float4(0.0f);
+                }
+            }
         } else {
-            device const half* kp = k_f16 + row * kv_f16_stride + kv_head_off + ulong(d0);
-            k0 = float4(*reinterpret_cast<device const half4*>(kp));
-            k1 = float4(*reinterpret_cast<device const half4*>(kp + 4));
-            device const half* vp = v_f16 + row * kv_f16_stride + kv_head_off + ulong(d0);
-            v0 = float4(*reinterpret_cast<device const half4*>(vp));
-            v1 = float4(*reinterpret_cast<device const half4*>(vp + 4));
+            const ulong row = ulong(cid);
+            if (KV_FMT == 1) {
+                const uint2 kw = *reinterpret_cast<device const uint2*>(kc + row * k_cs + kv_head_off + ulong(d0));
+                ks_f = float(ks[row * k_ss + kvs_head_off + ulong(sb)]);
+                k0   = float4(as_type<char4>(kw.x));
+                k1   = float4(as_type<char4>(kw.y));
+                const uint2 vw = *reinterpret_cast<device const uint2*>(vc + row * v_cs + kv_head_off + ulong(d0));
+                vs_f = float(vs[row * v_ss + kvs_head_off + ulong(sb)]);
+                v0   = float4(as_type<char4>(vw.x));
+                v1   = float4(as_type<char4>(vw.y));
+            } else if (KV_FMT == 2) {
+                device const uchar* kp = kc + row * k_cs + kv_nv4_head_off;
+                const uint kw = *reinterpret_cast<device const uint*>(kp + ulong(lane * 4u));
+                ks_f = float(qsa_a10_nvfp4_ue4m3_to_half(kp[128ul + ulong(nv4_sb)]));
+                k0   = float4(qsa_a10_nvfp4_unpack4_half(kw & 0xFFFFu, half(1.0h)));
+                k1   = float4(qsa_a10_nvfp4_unpack4_half(kw >> 16u, half(1.0h)));
+                device const uchar* vp = vc + row * v_cs + kv_nv4_head_off;
+                const uint vw = *reinterpret_cast<device const uint*>(vp + ulong(lane * 4u));
+                vs_f = float(qsa_a10_nvfp4_ue4m3_to_half(vp[128ul + ulong(nv4_sb)]));
+                v0   = float4(qsa_a10_nvfp4_unpack4_half(vw & 0xFFFFu, half(1.0h)));
+                v1   = float4(qsa_a10_nvfp4_unpack4_half(vw >> 16u, half(1.0h)));
+            } else {
+                device const half* kp = k_f16 + row * kv_f16_stride + kv_head_off + ulong(d0);
+                k0 = float4(*reinterpret_cast<device const half4*>(kp));
+                k1 = float4(*reinterpret_cast<device const half4*>(kp + 4));
+                device const half* vp = v_f16 + row * kv_f16_stride + kv_head_off + ulong(d0);
+                v0 = float4(*reinterpret_cast<device const half4*>(vp));
+                v1 = float4(*reinterpret_cast<device const half4*>(vp + 4));
+            }
         }
 
 #pragma clang loop unroll(full)
         for (int hp = 0; hp < 4; ++hp) {
             if (FULL4 || hp < h_cnt) {
                 float d = dot(float4(q0_h[hp]), k0) + dot(float4(q1_h[hp]), k1);
-                if (IS_Q8) d *= ks_f;
+                if (KV_FMT != 0) d *= ks_f;
                 const float sc = simd_sum(d) * scale_log2e;
                 if (sc > m[hp]) {
                     if (l[hp] > 0.0f && (!FAST_EXP || m[hp] > -FLT_MAX)) {
@@ -399,7 +583,7 @@ inline void q4_qsa_a10_attend_split_core(
                     ? (FAST_EXP ? metal::fast::exp2(sc - m[hp]) : exp2(sc - m[hp]))
                     : 0.0f;
                 l[hp]         += w;
-                const float wv = IS_Q8 ? (w * vs_f) : w;
+                const float wv = (KV_FMT != 0) ? (w * vs_f) : w;
                 acc0[hp] = fma(wv, v0, acc0[hp]);
                 acc1[hp] = fma(wv, v1, acc1[hp]);
             }
@@ -425,11 +609,11 @@ inline void q4_qsa_a10_attend_split_core(
     }
 }
 
-template <bool IS_Q8, bool FULL4>
+template <int KV_FMT, bool FULL4>
 kernel void q4_qsa_a10_attend_split_kernel(constant QsaA10SplitArgs& a [[buffer(0)]],
                                            uint3 group [[threadgroup_position_in_grid]],
                                            uint tid [[thread_index_in_threadgroup]]) {
-    q4_qsa_a10_attend_split_core<IS_Q8, FULL4, true>(
+    q4_qsa_a10_attend_split_core<KV_FMT, FULL4, true>(
         static_cast<device const float*>(a.q),
         a.k_data, a.k_scales, a.v_data, a.v_scales,
         static_cast<device const int*>(a.sel_ids),
@@ -442,21 +626,25 @@ kernel void q4_qsa_a10_attend_split_kernel(constant QsaA10SplitArgs& a [[buffer(
 }
 
 template [[host_name("q4_qsa_a10_attend_split_q8_full4")]]
-kernel decltype(q4_qsa_a10_attend_split_kernel<true, true>) q4_qsa_a10_attend_split_kernel<true, true>;
+kernel decltype(q4_qsa_a10_attend_split_kernel<1, true>) q4_qsa_a10_attend_split_kernel<1, true>;
 template [[host_name("q4_qsa_a10_attend_split_q8_gen")]]
-kernel decltype(q4_qsa_a10_attend_split_kernel<true, false>) q4_qsa_a10_attend_split_kernel<true, false>;
+kernel decltype(q4_qsa_a10_attend_split_kernel<1, false>) q4_qsa_a10_attend_split_kernel<1, false>;
 template [[host_name("q4_qsa_a10_attend_split_f16_full4")]]
-kernel decltype(q4_qsa_a10_attend_split_kernel<false, true>) q4_qsa_a10_attend_split_kernel<false, true>;
+kernel decltype(q4_qsa_a10_attend_split_kernel<0, true>) q4_qsa_a10_attend_split_kernel<0, true>;
 template [[host_name("q4_qsa_a10_attend_split_f16_gen")]]
-kernel decltype(q4_qsa_a10_attend_split_kernel<false, false>) q4_qsa_a10_attend_split_kernel<false, false>;
+kernel decltype(q4_qsa_a10_attend_split_kernel<0, false>) q4_qsa_a10_attend_split_kernel<0, false>;
+template [[host_name("q4_qsa_a10_attend_split_nvfp4_full4")]]
+kernel decltype(q4_qsa_a10_attend_split_kernel<2, true>) q4_qsa_a10_attend_split_kernel<2, true>;
+template [[host_name("q4_qsa_a10_attend_split_nvfp4_gen")]]
+kernel decltype(q4_qsa_a10_attend_split_kernel<2, false>) q4_qsa_a10_attend_split_kernel<2, false>;
 
-template <bool IS_Q8, bool FULL4>
+template <int KV_FMT, bool FULL4>
 kernel void q4_qsa_a10_attend_seqs_split_kernel(constant QsaA10SeqsSplitArgs& a [[buffer(0)]],
                                                 uint3 group [[threadgroup_position_in_grid]],
                                                 uint tid [[thread_index_in_threadgroup]]) {
     const int qi = int(group.x);
     if (qi >= a.rows) return;
-    q4_qsa_a10_attend_split_core<IS_Q8, FULL4, false>(
+    q4_qsa_a10_attend_split_core<KV_FMT, FULL4, false>(
         static_cast<device const float*>(a.q),
         a.k_data[qi], a.k_scales[qi], a.v_data[qi], a.v_scales[qi],
         static_cast<device const int*>(a.sel_ids),
@@ -469,19 +657,38 @@ kernel void q4_qsa_a10_attend_seqs_split_kernel(constant QsaA10SeqsSplitArgs& a 
 }
 
 template [[host_name("q4_qsa_a10_attend_seqs_split_q8_full4")]]
-kernel decltype(q4_qsa_a10_attend_seqs_split_kernel<true, true>) q4_qsa_a10_attend_seqs_split_kernel<true, true>;
+kernel decltype(q4_qsa_a10_attend_seqs_split_kernel<1, true>) q4_qsa_a10_attend_seqs_split_kernel<1, true>;
 template [[host_name("q4_qsa_a10_attend_seqs_split_q8_gen")]]
-kernel decltype(q4_qsa_a10_attend_seqs_split_kernel<true, false>) q4_qsa_a10_attend_seqs_split_kernel<true, false>;
+kernel decltype(q4_qsa_a10_attend_seqs_split_kernel<1, false>) q4_qsa_a10_attend_seqs_split_kernel<1, false>;
 template [[host_name("q4_qsa_a10_attend_seqs_split_f16_full4")]]
-kernel decltype(q4_qsa_a10_attend_seqs_split_kernel<false, true>) q4_qsa_a10_attend_seqs_split_kernel<false, true>;
+kernel decltype(q4_qsa_a10_attend_seqs_split_kernel<0, true>) q4_qsa_a10_attend_seqs_split_kernel<0, true>;
 template [[host_name("q4_qsa_a10_attend_seqs_split_f16_gen")]]
-kernel decltype(q4_qsa_a10_attend_seqs_split_kernel<false, false>) q4_qsa_a10_attend_seqs_split_kernel<false, false>;
+kernel decltype(q4_qsa_a10_attend_seqs_split_kernel<0, false>) q4_qsa_a10_attend_seqs_split_kernel<0, false>;
+template [[host_name("q4_qsa_a10_attend_seqs_split_nvfp4_full4")]]
+kernel decltype(q4_qsa_a10_attend_seqs_split_kernel<2, true>) q4_qsa_a10_attend_seqs_split_kernel<2, true>;
+template [[host_name("q4_qsa_a10_attend_seqs_split_nvfp4_gen")]]
+kernel decltype(q4_qsa_a10_attend_seqs_split_kernel<2, false>) q4_qsa_a10_attend_seqs_split_kernel<2, false>;
 
-// Opt-in specialized Q8 full4 ring=0 fast::exp2 kernels (STRATA_METAL_QSA_A10_FEXP=1).
+// Opt-in specialized full4 ring=0 fast::exp2 kernels (STRATA_METAL_QSA_A10_FEXP=1).
 kernel void q4_qsa_a10_attend_split_q8_full4_fexp(constant QsaA10SplitArgs& a [[buffer(0)]],
                                                   uint3 group [[threadgroup_position_in_grid]],
                                                   uint tid [[thread_index_in_threadgroup]]) {
-    q4_qsa_a10_attend_split_core<true, true, false, true>(
+    q4_qsa_a10_attend_split_core<1, true, false, true>(
+        static_cast<device const float*>(a.q),
+        a.k_data, a.k_scales, a.v_data, a.v_scales,
+        static_cast<device const int*>(a.sel_ids),
+        static_cast<device const int*>(a.sel_count),
+        static_cast<device float*>(a.part_acc),
+        static_cast<device float*>(a.part_m),
+        static_cast<device float*>(a.part_l),
+        a.k_cs, a.v_cs, a.sel_cap, a.n_splits, a.n_head, a.n_kv, a.rows, 0, a.scale,
+        group, tid);
+}
+
+kernel void q4_qsa_a10_attend_split_nvfp4_full4_fexp(constant QsaA10SplitArgs& a [[buffer(0)]],
+                                                     uint3 group [[threadgroup_position_in_grid]],
+                                                     uint tid [[thread_index_in_threadgroup]]) {
+    q4_qsa_a10_attend_split_core<2, true, false, true>(
         static_cast<device const float*>(a.q),
         a.k_data, a.k_scales, a.v_data, a.v_scales,
         static_cast<device const int*>(a.sel_ids),
@@ -498,7 +705,7 @@ kernel void q4_qsa_a10_attend_seqs_split_q8_full4_fexp(constant QsaA10SeqsSplitA
                                                        uint tid [[thread_index_in_threadgroup]]) {
     const int qi = int(group.x);
     if (qi >= a.rows) return;
-    q4_qsa_a10_attend_split_core<true, true, false, true>(
+    q4_qsa_a10_attend_split_core<1, true, false, true>(
         static_cast<device const float*>(a.q),
         a.k_data[qi], a.k_scales[qi], a.v_data[qi], a.v_scales[qi],
         static_cast<device const int*>(a.sel_ids),
@@ -509,6 +716,85 @@ kernel void q4_qsa_a10_attend_seqs_split_q8_full4_fexp(constant QsaA10SeqsSplitA
         a.k_cs, a.v_cs, a.sel_cap, a.n_splits, a.n_head, a.n_kv, a.rows, 0, a.scale,
         group, tid);
 }
+
+kernel void q4_qsa_a10_attend_seqs_split_nvfp4_full4_fexp(constant QsaA10SeqsSplitArgs& a [[buffer(0)]],
+                                                          uint3 group [[threadgroup_position_in_grid]],
+                                                          uint tid [[thread_index_in_threadgroup]]) {
+    const int qi = int(group.x);
+    if (qi >= a.rows) return;
+    q4_qsa_a10_attend_split_core<2, true, false, true>(
+        static_cast<device const float*>(a.q),
+        a.k_data[qi], a.k_scales[qi], a.v_data[qi], a.v_scales[qi],
+        static_cast<device const int*>(a.sel_ids),
+        static_cast<device const int*>(a.sel_count),
+        static_cast<device float*>(a.part_acc),
+        static_cast<device float*>(a.part_m),
+        static_cast<device float*>(a.part_l),
+        a.k_cs, a.v_cs, a.sel_cap, a.n_splits, a.n_head, a.n_kv, a.rows, 0, a.scale,
+        group, tid);
+}
+
+// Opt-in 2-segment Q8_0 KV Copy-on-Write multi-seq split kernels (STRATA_METAL_QSA_A10_COW=1).
+template <bool FULL4, bool FAST_EXP>
+kernel void q4_qsa_a10_attend_seqs_split_q8_cow_kernel(constant QsaA10SeqsCowSplitArgs& a [[buffer(0)]],
+                                                       uint3 group [[threadgroup_position_in_grid]],
+                                                       uint tid [[thread_index_in_threadgroup]]) {
+    const int qi = int(group.x);
+    if (qi >= a.rows) return;
+    q4_qsa_a10_attend_split_core<1, FULL4, false, FAST_EXP, true>(
+        static_cast<device const float*>(a.q),
+        a.k_data[qi], a.k_scales[qi], a.v_data[qi], a.v_scales[qi],
+        static_cast<device const int*>(a.sel_ids),
+        static_cast<device const int*>(a.sel_count),
+        static_cast<device float*>(a.part_acc),
+        static_cast<device float*>(a.part_m),
+        static_cast<device float*>(a.part_l),
+        a.k_cs, a.v_cs, a.sel_cap, a.n_splits, a.n_head, a.n_kv, a.rows, 0, a.scale,
+        group, tid,
+        a.pfx_k_data[qi], a.pfx_k_scales[qi], a.pfx_v_data[qi], a.pfx_v_scales[qi],
+        a.pfx_len[qi]);
+}
+
+template [[host_name("q4_qsa_a10_attend_seqs_split_q8_full4_cow")]]
+kernel decltype(q4_qsa_a10_attend_seqs_split_q8_cow_kernel<true, false>)
+    q4_qsa_a10_attend_seqs_split_q8_cow_kernel<true, false>;
+template [[host_name("q4_qsa_a10_attend_seqs_split_q8_gen_cow")]]
+kernel decltype(q4_qsa_a10_attend_seqs_split_q8_cow_kernel<false, false>)
+    q4_qsa_a10_attend_seqs_split_q8_cow_kernel<false, false>;
+template [[host_name("q4_qsa_a10_attend_seqs_split_q8_full4_cow_fexp")]]
+kernel decltype(q4_qsa_a10_attend_seqs_split_q8_cow_kernel<true, true>)
+    q4_qsa_a10_attend_seqs_split_q8_cow_kernel<true, true>;
+
+// Opt-in 2-segment NVFP4-G16 KV Copy-on-Write multi-seq split kernels (STRATA_METAL_QSA_A10_NVFP4_SEQS=1 + COW=1).
+template <bool FULL4, bool FAST_EXP>
+kernel void q4_qsa_a10_attend_seqs_split_nvfp4_cow_kernel(constant QsaA10SeqsCowSplitArgs& a [[buffer(0)]],
+                                                          uint3 group [[threadgroup_position_in_grid]],
+                                                          uint tid [[thread_index_in_threadgroup]]) {
+    const int qi = int(group.x);
+    if (qi >= a.rows) return;
+    q4_qsa_a10_attend_split_core<2, FULL4, false, FAST_EXP, true>(
+        static_cast<device const float*>(a.q),
+        a.k_data[qi], nullptr, a.v_data[qi], nullptr,
+        static_cast<device const int*>(a.sel_ids),
+        static_cast<device const int*>(a.sel_count),
+        static_cast<device float*>(a.part_acc),
+        static_cast<device float*>(a.part_m),
+        static_cast<device float*>(a.part_l),
+        a.k_cs, a.v_cs, a.sel_cap, a.n_splits, a.n_head, a.n_kv, a.rows, 0, a.scale,
+        group, tid,
+        a.pfx_k_data[qi], nullptr, a.pfx_v_data[qi], nullptr,
+        a.pfx_len[qi]);
+}
+
+template [[host_name("q4_qsa_a10_attend_seqs_split_nvfp4_full4_cow")]]
+kernel decltype(q4_qsa_a10_attend_seqs_split_nvfp4_cow_kernel<true, false>)
+    q4_qsa_a10_attend_seqs_split_nvfp4_cow_kernel<true, false>;
+template [[host_name("q4_qsa_a10_attend_seqs_split_nvfp4_gen_cow")]]
+kernel decltype(q4_qsa_a10_attend_seqs_split_nvfp4_cow_kernel<false, false>)
+    q4_qsa_a10_attend_seqs_split_nvfp4_cow_kernel<false, false>;
+template [[host_name("q4_qsa_a10_attend_seqs_split_nvfp4_full4_cow_fexp")]]
+kernel decltype(q4_qsa_a10_attend_seqs_split_nvfp4_cow_kernel<true, true>)
+    q4_qsa_a10_attend_seqs_split_nvfp4_cow_kernel<true, true>;
 
 // Warp-parallel ungated FP32 merge: Grid {n_head, rows, 1}, Threads 32, 0 B TGSM, 0 barriers, n_splits in [1, 64].
 kernel void q4_qsa_a10_merge_f32(constant QsaA10MergeArgs& a [[buffer(0)]],

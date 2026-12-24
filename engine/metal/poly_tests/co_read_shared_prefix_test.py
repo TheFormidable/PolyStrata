@@ -5,7 +5,8 @@
   STRATA_POLY_RADIX_TAIL_MARK, STRATA_POLY_PREFIX_ZERO_COPY)
 - Mid-read cancel safety
 - Default-OFF & explicit =0 rollback checks
-- --kv nvfp4 + STRATA_METAL_KV_COW=1 fail-closed parity check
+- --kv nvfp4 + STRATA_METAL_KV_COW=1 active CoW parity check (including dense & MTP draft layers)
+- --kv fp16 + STRATA_METAL_KV_COW=1 fail-closed parity check
 """
 import json
 import os
@@ -40,6 +41,7 @@ PR1_CLEAN_KEYS = (
     "STRATA_METAL_COPY_SEQ_BATCH",
     "STRATA_POLY_RADIX_TAIL_MARK",
     "STRATA_POLY_PREFIX_ZERO_COPY",
+    "STRATA_METAL_BATCH_NVFP4",
     "STRATA_METAL_KV_COW",
     "STRATA_TRACE_EVENTS",
 )
@@ -524,12 +526,18 @@ def test_bco_fuse_lead_max_new_1(expected):
         log.close()
 
 
-def test_nvfp4_kv_cow_fail_closed():
-    """Verify --kv nvfp4 + STRATA_METAL_KV_COW=1 fails closed (kv_cow_hit=0) with bit-exact parity vs =0."""
-    nvfp4_cli = ["--no-draft", "--kv", "nvfp4", "--kv-grow", "--metal-optimize", "--metal-memory", "balanced"]
-    solo_nv = {s: solo_tokens(PROMPTS[s], prompt_batch=256, cli_override=nvfp4_cli) for s in range(4)}
+def test_nvfp4_kv_cow_and_fp16_fail_closed():
+    """Verify --kv nvfp4 + STRATA_METAL_KV_COW=1 actively hits (kv_cow_hit=1) across QSA + dense/MTP layers
+    with bit-exact parity vs =0 and solo, while --kv fp16 fails closed (kv_cow_hit=0)."""
+    # Use a suffix > 128 tokens past prefix_at + --conversation-cache-min-tokens 32 so branch_kv_cow(len(PREFIX))
+    # actually runs on the 512-ctx synthetic model (default park_min is 1024).
+    cow_prime = PREFIX + [((i * 19 + 5) % 240) + 1 for i in range(140)]
 
-    def run_nvfp4(cow_val):
+    def run_kv_fmt(kv_fmt, cow_val):
+        cli = list(extra) + [
+            "--kv", kv_fmt, "--kv-grow", "--metal-optimize", "--metal-memory", "balanced",
+            "--conversation-cache-min-tokens", "32",
+        ]
         proc, lines, log = start_proc(
             extra_env={
                 "STRATA_COALESCE_SHARED_PREFIX": "1",
@@ -538,11 +546,13 @@ def test_nvfp4_kv_cow_fail_closed():
             },
             batch=4,
             prompt_batch=256,
-            cli_override=nvfp4_cli,
+            cli_override=cli,
         )
         try:
             read_until(lines, lambda l: l.startswith("READY "))
-            prime_prefix(proc, lines)
+            proc.stdin.write(f"GEN 1 temperature=0 prefix_at={len(PREFIX)} {fmt(cow_prime)}\n")
+            proc.stdin.flush()
+            read_until(lines, lambda l: l.startswith("DONE "))
             proc.stdin.write(
                 f"BCO 1 {fmt(PROMPTS[1])}\n"
                 f"BCO 2 {fmt(PROMPTS[2])}\n"
@@ -623,16 +633,192 @@ def test_nvfp4_kv_cow_fail_closed():
                 proc.wait()
             log.close()
 
-    got_on, traces_on = run_nvfp4("1")
-    got_off, _ = run_nvfp4("0")
+    nvfp4_cli = list(extra) + ["--kv", "nvfp4", "--kv-grow", "--metal-optimize", "--metal-memory", "balanced"]
+    solo_nv = {s: solo_tokens(PROMPTS[s], prompt_batch=256, cli_override=nvfp4_cli) for s in range(4)}
+    got_on, traces_on = run_kv_fmt("nvfp4", "1")
+    got_off, traces_off = run_kv_fmt("nvfp4", "0")
     for s in range(4):
         assert got_on[s] == got_off[s] == solo_nv[s], (
             f"--kv nvfp4 KV_COW=1 mismatch slot {s}:\n  cow1={got_on[s]}\n  cow0={got_off[s]}\n  solo={solo_nv[s]}"
         )
-    pin_traces = [t for t in traces_on if t.get("kind") == "pin_restore"]
-    assert pin_traces, f"expected pin_restore TTRACE under --kv nvfp4, got {traces_on}"
-    assert all(t.get("kv_cow_hit") == 0 for t in pin_traces), (
-        f"--kv nvfp4 MUST fail closed (kv_cow_hit=0), got {pin_traces}"
+    pin_traces_on = [t for t in traces_on if t.get("kind") == "pin_restore"]
+    pin_traces_off = [t for t in traces_off if t.get("kind") == "pin_restore"]
+    assert pin_traces_on and pin_traces_off, f"expected pin_restore TTRACE under --kv nvfp4, got {traces_on}"
+    assert any(t.get("kv_cow_hit") == 1 for t in pin_traces_on), (
+        f"--kv nvfp4 + STRATA_METAL_KV_COW=1 expected kv_cow_hit=1, got {pin_traces_on}"
+    )
+    assert all(t.get("kv_cow_hit") == 0 for t in pin_traces_off), (
+        f"--kv nvfp4 + STRATA_METAL_KV_COW=0 must never hit, got {pin_traces_off}"
+    )
+
+    fp16_on, fp16_tr_on = run_kv_fmt("fp16", "1")
+    fp16_off, _ = run_kv_fmt("fp16", "0")
+    for s in range(4):
+        assert fp16_on[s] == fp16_off[s], (
+            f"--kv fp16 KV_COW=1 mismatch slot {s}:\n  cow1={fp16_on[s]}\n  cow0={fp16_off[s]}"
+        )
+    fp16_pins = [t for t in fp16_tr_on if t.get("kind") == "pin_restore"]
+    assert fp16_pins, f"expected pin_restore TTRACE under --kv fp16, got {fp16_tr_on}"
+    assert all(t.get("kv_cow_hit") == 0 for t in fp16_pins), (
+        f"--kv fp16 MUST fail closed (kv_cow_hit=0), got {fp16_pins}"
+    )
+
+
+def test_nvfp4_shared_prefix_ge256_kv_cow():
+    """Regression for #958: real --serve traffic with prefix_at >= auto_prefix_min (256) and
+    --shared-prefix-mib 64 must capture a Metal 2-segment KV CoW slab non-destructively on Turn 1
+    (keeping Turn 1 multi-token decode exact and cur().rows empty), hit kv_cow_hit=1 specifically
+    on Turn 2 BGEN 0, and restore cleanly via from_pinned() on Turn 3 after Turn 1 eviction."""
+    pfx_256 = [((i * 37 + 11) % 240) + 1 for i in range(256)]
+    prime_256 = pfx_256 + [((i * 19 + 5) % 240) + 1 for i in range(140)]
+    sufs_256 = [[((i * 13 + 3 + s * 7) % 240) + 1 for i in range(38 + s * 2)] for s in range(4)]
+    prompts_256 = [pfx_256 + suf for suf in sufs_256]
+    prime_max_new = 8
+    evict_prompts = [
+        [((i * 23 + 7 + k * 11) % 240) + 1 for i in range(44)]
+        for k in range(3)
+    ]
+
+    def run_case(cow_val):
+        cli = list(extra) + [
+            "--kv", "nvfp4", "--kv-grow", "--metal-optimize", "--metal-memory", "balanced",
+            "--conversation-cache-min-tokens", "32",
+            "--conversation-cache-slots", "2",
+        ]
+        proc, lines, log = start_proc(
+            extra_env={
+                "STRATA_COALESCE_SHARED_PREFIX": "1",
+                "STRATA_METAL_KV_COW": cow_val,
+                "STRATA_TRACE_EVENTS": "1",
+            },
+            batch=4,
+            prompt_batch=256,
+            cli_override=cli,
+        )
+        try:
+            read_until(lines, lambda l: l.startswith("READY "))
+            proc.stdin.write(f"GEN {prime_max_new} temperature=0 prefix_at={len(pfx_256)} {fmt(prime_256)}\n")
+            proc.stdin.flush()
+            prime_out = read_until(lines, lambda l: l.startswith("DONE "))
+            prime_toks = [int(l.split()[1]) for l in prime_out if l.startswith("T ")]
+            assert len(prime_toks) == prime_max_new, (len(prime_toks), prime_out)
+
+            proc.stdin.write(
+                f"BCO 1 {fmt(prompts_256[1])}\n"
+                f"BCO 2 {fmt(prompts_256[2])}\n"
+                f"BCO 3 {fmt(prompts_256[3])}\n"
+                f"BGEN 0 {MAX_NEW} temperature=0 {fmt(prompts_256[0])}\n"
+            )
+            proc.stdin.flush()
+
+            bgen0_traces = []
+            ttraces = []
+            adm_tok = {}
+            slot_bts = {0: [], 1: [], 2: [], 3: []}
+            bdone = {}
+            bcoks = {}
+            last_t = None
+            while len(bcoks) < 3 or 0 not in adm_tok:
+                line = lines.get(timeout=60)
+                assert line is not None and not line.startswith("ERR") and not line.startswith("SERR"), line
+                if line.startswith("TTRACE "):
+                    tr = json.loads(line[len("TTRACE "):])
+                    bgen0_traces.append(tr)
+                    ttraces.append(tr)
+                    continue
+                f = line.split()
+                if f[0] == "T":
+                    last_t = int(f[1])
+                elif f[0] == "BCOK":
+                    bcoks[int(f[1])] = int(f[2])
+                elif f[0] == "BADM":
+                    adm_tok[int(f[1])] = last_t
+                    last_t = None
+                elif f[0] == "BT":
+                    slot_bts[int(f[1])].append(int(f[2]))
+                elif f[0] == "BDONE":
+                    bdone[int(f[1])] = f
+
+            for s in (1, 2, 3):
+                proc.stdin.write(f"BGEN {s} {MAX_NEW} temperature=0 {fmt(prompts_256[s])}\n")
+                proc.stdin.flush()
+                while True:
+                    line = lines.get(timeout=60)
+                    assert line is not None and not line.startswith("ERR") and not line.startswith("SERR"), line
+                    if line.startswith("TTRACE "):
+                        ttraces.append(json.loads(line[len("TTRACE "):]))
+                        continue
+                    f = line.split()
+                    if f[0] == "T":
+                        last_t = int(f[1])
+                    elif f[0] == "BADM":
+                        adm_tok[int(f[1])] = last_t
+                        last_t = None
+                        break
+                    elif f[0] == "BT":
+                        slot_bts[int(f[1])].append(int(f[2]))
+                    elif f[0] == "BDONE":
+                        bdone[int(f[1])] = f
+
+            while len(bdone) < 4:
+                line = lines.get(timeout=60)
+                assert line is not None and not line.startswith("ERR") and not line.startswith("SERR"), line
+                if line.startswith("TTRACE "):
+                    ttraces.append(json.loads(line[len("TTRACE "):]))
+                    continue
+                f = line.split()
+                if f[0] == "BT":
+                    slot_bts[int(f[1])].append(int(f[2]))
+                elif f[0] == "BDONE":
+                    bdone[int(f[1])] = f
+
+            # Turn 3: evict Turn 1/2 parked slots (--conversation-cache-slots 2) so auto_prefixes_ is the
+            # sole remaining holder, then confirm from_pinned() restores prompts_256[0] cleanly at 256.
+            for ep in evict_prompts:
+                proc.stdin.write(f"GEN 1 temperature=0 {fmt(ep)}\n")
+                proc.stdin.flush()
+                read_until(lines, lambda l: l.startswith("DONE "))
+            proc.stdin.write(f"GEN {MAX_NEW} temperature=0 {fmt(prompts_256[0])}\n")
+            proc.stdin.flush()
+            turn3_out = read_until(lines, lambda l: l.startswith("DONE "))
+            turn3_resume = [int(l.split()[1]) for l in turn3_out if l.startswith("RESUME ")]
+            turn3_toks = [int(l.split()[1]) for l in turn3_out if l.startswith("T ")]
+            assert turn3_resume == [len(pfx_256)], (turn3_resume, turn3_out)
+
+            proc.stdin.write("QUIT\n")
+            proc.stdin.flush()
+            assert proc.wait(timeout=30) == 0
+            return prime_toks, {s: [adm_tok[s]] + slot_bts[s] for s in range(4)}, turn3_toks, bgen0_traces, ttraces
+        except Exception:
+            log.seek(0)
+            print(log.read(), file=sys.stderr)
+            raise
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            log.close()
+
+    nvfp4_cli = list(extra) + ["--kv", "nvfp4", "--kv-grow", "--metal-optimize", "--metal-memory", "balanced"]
+    solo_nv = {s: solo_tokens(prompts_256[s], prompt_batch=256, cli_override=nvfp4_cli) for s in range(4)}
+    prime_on, got_on, t3_on, bgen0_on, traces_on = run_case("1")
+    prime_off, got_off, t3_off, bgen0_off, traces_off = run_case("0")
+    assert prime_on == prime_off, f"Turn 1 keep-live mismatch: cow1={prime_on} cow0={prime_off}"
+    for s in range(4):
+        assert got_on[s] == got_off[s] == solo_nv[s], (
+            f"--kv nvfp4 prefix_at=256 mismatch slot {s}:\n  cow1={got_on[s]}\n  cow0={got_off[s]}\n  solo={solo_nv[s]}"
+        )
+    assert t3_on == t3_off == solo_nv[0], (
+        f"--kv nvfp4 Turn 3 evicted from_pinned mismatch:\n  cow1={t3_on}\n  cow0={t3_off}\n  solo={solo_nv[0]}"
+    )
+    bgen0_pins_on = [t for t in bgen0_on if t.get("kind") == "pin_restore"]
+    pin_off = [t for t in traces_off if t.get("kind") == "pin_restore"]
+    assert bgen0_pins_on and pin_off, f"expected pin_restore TTRACE under prefix_at=256, got {traces_on}"
+    assert any(t.get("kv_cow_hit") == 1 for t in bgen0_pins_on), (
+        f"--kv nvfp4 prefix_at=256 BGEN 0 expected kv_cow_hit=1, got {bgen0_pins_on}"
+    )
+    assert all(t.get("kv_cow_hit") == 0 for t in pin_off), (
+        f"--kv nvfp4 prefix_at=256 + STRATA_METAL_KV_COW=0 must never hit, got {pin_off}"
     )
 
 
@@ -665,11 +851,12 @@ test_mid_read_cancel_cleans_co_slots(expected)
 # Default-OFF (unset) and explicit =0 rollback checks for STRATA_COALESCE_SHARED_PREFIX:
 test_rollback_env_disables_shared_prefix_fork(expected, extra_env={})
 test_rollback_env_disables_shared_prefix_fork(expected, extra_env={"STRATA_COALESCE_SHARED_PREFIX": "0"})
-# Mandatory --kv nvfp4 + STRATA_METAL_KV_COW=1 fail-closed check:
-test_nvfp4_kv_cow_fail_closed()
+# Mandatory --kv nvfp4 active CoW + --kv fp16 fail-closed check:
+test_nvfp4_kv_cow_and_fp16_fail_closed()
+test_nvfp4_shared_prefix_ge256_kv_cow()
 
 print(
     f"co_read_shared_prefix_test ({' '.join(extra)}): 4-way start_pos>0 parity (multi-pack + single-pack), "
     "opt-in toggles & rollbacks, max_new=1 edge, mixed BCO, cancel cleanup, default-OFF check, "
-    "and --kv nvfp4 KV CoW fail-closed passed"
+    "--kv nvfp4 active KV CoW, and --kv fp16 KV CoW fail-closed passed"
 )

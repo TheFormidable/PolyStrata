@@ -29,7 +29,7 @@ bool gr_mpp_ready() noexcept {
         try {
             std::string err;
             const auto& src = metal_detail::gr_mpp_i8_source();
-            return gpu::metal::pipeline(kLibName, src.c_str(), "poly_a10_gr_up_gate_mean_mpp_f16", err,
+            return strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_gr_up_gate_mean_mpp_f16", err,
                                         /*fast_math=*/true) != nullptr;
         } catch (...) {
             return false;
@@ -55,10 +55,10 @@ bool gr_mpp_i8_ready() noexcept {
             std::string err;
             const auto& src = metal_detail::gr_mpp_i8_source();
             for (const char* k : kI8SafeKernels) {
-                auto* p = gpu::metal::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/false);
+                auto* p = strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/false);
                 if (!p || gpu::metal::max_threads(p) < 256u) return false;
             }
-            auto* pmpp = gpu::metal::pipeline(kLibName, src.c_str(), "poly_a10_gr_up_gate_mean_mpp_i8", err,
+            auto* pmpp = strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_gr_up_gate_mean_mpp_i8", err,
                                               /*fast_math=*/true);
             return pmpp != nullptr && gpu::metal::max_threads(pmpp) >= 128u;
         } catch (...) {
@@ -73,7 +73,7 @@ bool gr_mpp_i8_v2_ready() noexcept {
         try {
             std::string err;
             const auto& src = metal_detail::gr_mpp_i8_source();
-            auto* pmpp = gpu::metal::pipeline(kLibName, src.c_str(), "poly_a10_gr_up_gate_mean_mpp_i8_v2", err,
+            auto* pmpp = strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_gr_up_gate_mean_mpp_i8_v2", err,
                                               /*fast_math=*/true);
             return pmpp != nullptr && gpu::metal::max_threads(pmpp) >= 128u;
         } catch (...) {
@@ -427,15 +427,17 @@ bool prefill_a10_gr_flag_on() noexcept {
 bool gr_prefill_i8_flag_on() noexcept {
     const int ov = g_override_gr_prefill_i8.load(std::memory_order_acquire);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = (parse_optional_bool_env("STRATA_METAL_GR_PREFILL_I8") == 1);
-    return env_on;
+    static const int env = parse_optional_bool_env("STRATA_METAL_GR_PREFILL_I8");
+    if (env >= 0) return env != 0;
+    return metal_tier_defaults_now().gr_prefill_i8;
 }
 
 bool gr_prefill_i8_v2_flag_on() noexcept {
     const int ov = g_override_gr_prefill_i8_v2.load(std::memory_order_acquire);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = (parse_optional_bool_env("STRATA_METAL_GR_PREFILL_I8_V2") == 1);
-    return env_on;
+    static const int env = parse_optional_bool_env("STRATA_METAL_GR_PREFILL_I8_V2");
+    if (env >= 0) return env != 0;
+    return metal_tier_defaults_now().gr_prefill_i8_v2;
 }
 
 void gr_mpp_norm_half_4s_raw(const float* r, const float* w_norm, float* xn, void* mq,
@@ -708,9 +710,9 @@ void warm_gr_mpp_i8_pipelines() {
             "poly_a10_dequant_q8_0_to_half",
         };
         for (const char* k : kSafeKernels) {
-            gpu::metal::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/false);
+            strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/false);
         }
-        gpu::metal::pipeline(kLibName, src.c_str(), "poly_a10_gr_up_gate_mean_mpp_f16", err, /*fast_math=*/true);
+        strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_gr_up_gate_mean_mpp_f16", err, /*fast_math=*/true);
         return true;
     }();
     (void) warmed;
@@ -719,9 +721,9 @@ void warm_gr_mpp_i8_pipelines() {
             const auto& src = metal_detail::gr_mpp_i8_source();
             std::string err;
             for (const char* k : kI8SafeKernels) {
-                gpu::metal::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/false);
+                strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/false);
             }
-            gpu::metal::pipeline(kLibName, src.c_str(), "poly_a10_gr_up_gate_mean_mpp_i8", err, /*fast_math=*/true);
+            strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_gr_up_gate_mean_mpp_i8", err, /*fast_math=*/true);
             return true;
         }();
         (void) warmed_i8;
@@ -730,7 +732,7 @@ void warm_gr_mpp_i8_pipelines() {
         static const bool warmed_i8_v2 = [] {
             const auto& src = metal_detail::gr_mpp_i8_source();
             std::string err;
-            gpu::metal::pipeline(kLibName, src.c_str(), "poly_a10_gr_up_gate_mean_mpp_i8_v2", err, /*fast_math=*/true);
+            strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_gr_up_gate_mean_mpp_i8_v2", err, /*fast_math=*/true);
             return true;
         }();
         (void) warmed_i8_v2;

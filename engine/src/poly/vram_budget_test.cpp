@@ -1,4 +1,5 @@
 #include "strata/poly/vram_budget.hpp"
+#include "stage_lend_decode.hpp"
 #include "vram_kv_fallback.hpp"
 #include "vram_physical.hpp"
 #include "wddm_runtime_floor.hpp"
@@ -1151,6 +1152,559 @@ void test_wddm_shared_guard_and_linux_uma_cap() {
     }
 }
 
+void test_engine_ledger_includes_subsystem_vram_794() {
+    constexpr uint64_t kM = uint64_t(1) << 20;
+    // Zero subsystem bytes matches existing ledger exactly.
+    CHECK(compute_engine_ledger_vram_bytes(3000 * kM, 1000 * kM) == 4000 * kM);
+    CHECK(compute_engine_ledger_vram_bytes(3000 * kM, 1000 * kM, 0) == 4000 * kM);
+
+    // Subsystem bytes (BasinKV + DFlash2/DMTP) are included in the ledger and clamp/evaluate on non-DXGI hosts.
+    const uint64_t used = compute_engine_ledger_vram_bytes(3000 * kM, 500 * kM, 700 * kM);
+    CHECK(used == 4200 * kM);
+
+    const MaxVramCacheCapResult cap = clamp_cache_budget_to_max_vram(
+        /*requested_cache_bytes=*/4096 * kM,
+        /*max_vram_bytes=*/6144 * kM,
+        /*engine_used_bytes=*/used,
+        /*post_cache_bytes=*/256 * kM,
+        /*vpool_bytes=*/500 * kM);
+    // active_used = 4200 - 500 = 3700; mandatory = 3700 + 256 = 3956; room = 6144 - 3956 = 2188 MiB.
+    CHECK(cap.mandatory_bytes == 3956 * kM);
+    CHECK(cap.capped_cache_bytes == 2188 * kM);
+    CHECK(cap.clamped);
+    CHECK(!cap.mandatory_exceeds_cap);
+
+    VramBudgetConfig cfg{};
+    cfg.reserve_bytes = 512 * kM;
+    cfg.grow_reserve_bytes = 512 * kM;
+    cfg.max_vram_bytes = 6144 * kM;
+    VramBudgetSnapshot snap{};
+    snap.dxgi_valid = false;
+    snap.cuda_free_bytes = 12000 * kM;
+    snap.engine_used_bytes = compute_engine_ledger_vram_bytes(4500 * kM, 0, 1200 * kM);
+    snap.extra_need_bytes = 600 * kM;  // 5700 + 600 = 6300 > 6144 by 156 MiB
+    const VramPressureDecision d = evaluate_vram_budget(cfg, snap);
+    CHECK(d.action == VramPressureAction::ShrinkAndFree);
+    CHECK(!d.can_cover_need);
+    CHECK(d.shrink_target_bytes == 156 * kM);
+
+    // Saturation check: no wrap-around near UINT64_MAX.
+    CHECK(compute_engine_ledger_vram_bytes(std::numeric_limits<uint64_t>::max() - 10, 5, 100) ==
+          std::numeric_limits<uint64_t>::max());
+}
+
+void test_wddm_cliff_step_and_recovery_818_849() {
+    // 1. #818: 22 GB DWM wobble with healthy margin re-baselines peak without triggering cliff rollback.
+    {
+        WddmCliffStepInput in{};
+        in.dxgi_ok = true;
+        in.peak_dxgi_budget = 21462 * MiB;
+        in.dxgi_budget = 20521 * MiB;
+        in.dxgi_usage = 15682 * MiB;
+        in.cuda_free = 6164 * MiB;
+        in.margin_bytes = 1280 * MiB;
+        const WddmCliffStepDecision d = evaluate_wddm_cliff_step(in);
+        CHECK(!d.budget_collapsed);
+        CHECK(!d.over_margin);
+        CHECK(d.next_peak_dxgi_budget == 20521 * MiB);
+
+        // Subsequent normal saturation reports over_margin without false budget_collapsed.
+        WddmCliffStepInput sat = in;
+        sat.peak_dxgi_budget = d.next_peak_dxgi_budget;
+        sat.dxgi_usage = 19250 * MiB;
+        sat.cuda_free = 1271 * MiB;
+        const WddmCliffStepDecision ds = evaluate_wddm_cliff_step(sat);
+        CHECK(ds.over_margin);
+        CHECK(!ds.budget_collapsed);
+    }
+
+    // 2. #849: 12 GB UE5 transient dip with healthy margin re-baselines, then rebounds cleanly.
+    {
+        WddmCliffStepInput dip{};
+        dip.dxgi_ok = true;
+        dip.peak_dxgi_budget = 11227 * MiB;
+        dip.dxgi_budget = 7736 * MiB;
+        dip.dxgi_usage = 5020 * MiB;
+        dip.cuda_free = 6593 * MiB;
+        dip.margin_bytes = 512 * MiB;
+        const WddmCliffStepDecision dd = evaluate_wddm_cliff_step(dip);
+        CHECK(!dd.budget_collapsed);
+        CHECK(!dd.over_margin);
+        CHECK(dd.next_peak_dxgi_budget == 7736 * MiB);
+
+        WddmCliffStepInput reb = dip;
+        reb.peak_dxgi_budget = dd.next_peak_dxgi_budget;
+        reb.dxgi_budget = 11227 * MiB;
+        const WddmCliffStepDecision dr = evaluate_wddm_cliff_step(reb);
+        CHECK(!dr.budget_collapsed);
+        CHECK(!dr.over_margin);
+        CHECK(dr.next_peak_dxgi_budget == 11227 * MiB);
+    }
+
+    // 3. Real 8 GB WDDM cliff triggers rollback, learns cap upon budget rebound, and backs off by cliff_margin.
+    {
+        WddmCliffStepInput in{};
+        in.dxgi_ok = true;
+        in.peak_dxgi_budget = 7131 * MiB;
+        in.dxgi_budget = 3688 * MiB;
+        in.dxgi_usage = 5500 * MiB;
+        in.cuda_free = 0;
+        in.margin_bytes = 384 * MiB;
+        const WddmCliffStepDecision d = evaluate_wddm_cliff_step(in);
+        CHECK(d.budget_collapsed);
+        CHECK(d.over_margin);
+        CHECK(d.next_peak_dxgi_budget == 7131 * MiB);
+
+        WddmCliffRollbackInput rb1{};
+        rb1.dxgi_ok = true;
+        rb1.budget_collapsed = d.budget_collapsed;
+        rb1.peak_dxgi_budget = 7131 * MiB;
+        rb1.dxgi_budget = 3688 * MiB;
+        rb1.dxgi_usage = 5372 * MiB;
+        rb1.cuda_free = 128 * MiB;
+        rb1.margin_bytes = 384 * MiB;
+        rb1.target_cap_margin = 256 * MiB;
+        const WddmCliffRollbackDecision r1 = evaluate_wddm_cliff_rollback(rb1);
+        CHECK(!r1.cliff_recovered);
+        CHECK(!r1.learned_cliff_cap);
+        CHECK(!r1.should_stop);
+
+        WddmCliffRollbackInput rb2 = rb1;
+        rb2.dxgi_budget = 7131 * MiB;
+        rb2.cuda_free = 1759 * MiB;
+        const WddmCliffRollbackDecision r2 = evaluate_wddm_cliff_rollback(rb2);
+        CHECK(r2.cliff_recovered);
+        CHECK(r2.learned_cliff_cap);
+        CHECK(r2.next_cliff_cap == 5372 * MiB);
+        CHECK(!r2.should_stop);
+
+        WddmCliffRollbackInput rb3 = rb2;
+        rb3.cliff_recovered = true;
+        rb3.current_cliff_cap = r2.next_cliff_cap;
+        rb3.dxgi_usage = 5116 * MiB;
+        rb3.cuda_free = 2015 * MiB;
+        const WddmCliffRollbackDecision r3 = evaluate_wddm_cliff_rollback(rb3);
+        CHECK(r3.should_stop);
+        CHECK(r3.next_cliff_cap == 5372 * MiB);
+    }
+
+    // 4. Gradual 2-step collapse (< 256 MiB dip keeps peak, then >= 256 MiB + margin breach triggers cliff).
+    {
+        WddmCliffStepInput s1{};
+        s1.dxgi_ok = true;
+        s1.peak_dxgi_budget = 7131 * MiB;
+        s1.dxgi_budget = 6950 * MiB;
+        s1.dxgi_usage = 5500 * MiB;
+        s1.cuda_free = 1450 * MiB;
+        s1.margin_bytes = 384 * MiB;
+        const WddmCliffStepDecision d1 = evaluate_wddm_cliff_step(s1);
+        CHECK(!d1.budget_collapsed);
+        CHECK(!d1.over_margin);
+        CHECK(d1.next_peak_dxgi_budget == 7131 * MiB);
+
+        WddmCliffStepInput s2 = s1;
+        s2.peak_dxgi_budget = d1.next_peak_dxgi_budget;
+        s2.dxgi_budget = 3688 * MiB;
+        s2.cuda_free = 0;
+        const WddmCliffStepDecision d2 = evaluate_wddm_cliff_step(s2);
+        CHECK(d2.budget_collapsed);
+        CHECK(d2.over_margin);
+    }
+
+    // 5. Persistent external app lowers budget into margin: rollback stops once full margin_bytes is restored.
+    {
+        WddmCliffStepInput in{};
+        in.dxgi_ok = true;
+        in.peak_dxgi_budget = 11227 * MiB;
+        in.dxgi_budget = 7200 * MiB;
+        in.dxgi_usage = 7000 * MiB;
+        in.cuda_free = 100 * MiB;
+        in.margin_bytes = 512 * MiB;
+        const WddmCliffStepDecision d = evaluate_wddm_cliff_step(in);
+        CHECK(d.budget_collapsed);
+        CHECK(d.over_margin);
+
+        WddmCliffRollbackInput rb{};
+        rb.dxgi_ok = true;
+        rb.budget_collapsed = d.budget_collapsed;
+        rb.peak_dxgi_budget = 11227 * MiB;
+        rb.dxgi_budget = 7200 * MiB;
+        rb.dxgi_usage = 6680 * MiB;
+        rb.cuda_free = 520 * MiB;
+        rb.margin_bytes = 512 * MiB;
+        rb.target_cap_margin = 256 * MiB;
+        const WddmCliffRollbackDecision r = evaluate_wddm_cliff_rollback(rb);
+        CHECK(r.should_stop);
+        CHECK(!r.cliff_recovered);
+        CHECK(!r.learned_cliff_cap);
+        CHECK(r.next_cliff_cap == 0);
+    }
+
+    // 6. !budget_collapsed && over_margin rollback never learns a cliff cap even when cliff_recovered is false,
+    //    and requires full margin_bytes (not target_cap_margin) before stopping.
+    {
+        WddmCliffRollbackInput rb{};
+        rb.dxgi_ok = true;
+        rb.budget_collapsed = false;
+        rb.cliff_recovered = false;
+        rb.peak_dxgi_budget = 20521 * MiB;
+        rb.dxgi_budget = 20521 * MiB;
+        rb.dxgi_usage = 20100 * MiB;  // 421 MiB free: >= target_cap_margin (256 MiB), < margin_bytes (1280 MiB)
+        rb.cuda_free = 421 * MiB;
+        rb.margin_bytes = 1280 * MiB;
+        rb.target_cap_margin = 256 * MiB;
+        const WddmCliffRollbackDecision r1 = evaluate_wddm_cliff_rollback(rb);
+        CHECK(!r1.learned_cliff_cap);
+        CHECK(!r1.cliff_recovered);
+        CHECK(r1.next_cliff_cap == 0);
+        CHECK(!r1.should_stop);
+
+        // Once full margin_bytes is restored, rollback stops cleanly without learning a cliff cap.
+        rb.dxgi_usage = 19200 * MiB;
+        rb.cuda_free = 1321 * MiB;
+        const WddmCliffRollbackDecision r2 = evaluate_wddm_cliff_rollback(rb);
+        CHECK(!r2.learned_cliff_cap);
+        CHECK(!r2.cliff_recovered);
+        CHECK(r2.next_cliff_cap == 0);
+        CHECK(r2.should_stop);
+    }
+
+    // 7. Tighter second cliff cap learned at a lower external-app budget pairs cliff_peak_budget with the
+    //    active cap so it clears cleanly once raw DXGI budget rebounds back to the original full budget.
+    {
+        uint64_t cliff_cap = 0;
+        uint64_t cliff_peak_b = 0;
+
+        // First cliff at full 11227 MiB budget learns 8000 MiB cap paired with 11227 MiB peak.
+        record_wddm_cliff_cap(cliff_cap, cliff_peak_b, 8000 * MiB, 11227 * MiB);
+        CHECK(cliff_cap == 8000 * MiB);
+        CHECK(cliff_peak_b == 11227 * MiB);
+        CHECK(!should_clear_wddm_cliff_cap(true, 11227 * MiB, cliff_cap, cliff_peak_b));
+
+        // External app dips DXGI budget to 7736 MiB and a second cliff tightens cap to 5500 MiB:
+        // peak must update to 7736 MiB (not stay pinned at 11227 MiB via std::max).
+        record_wddm_cliff_cap(cliff_cap, cliff_peak_b, 5500 * MiB, 7736 * MiB);
+        CHECK(cliff_cap == 5500 * MiB);
+        CHECK(cliff_peak_b == 7736 * MiB);
+        CHECK(!should_clear_wddm_cliff_cap(true, 7736 * MiB, cliff_cap, cliff_peak_b));
+
+        // A looser candidate cap does not replace either the active tighter cap or its paired peak.
+        record_wddm_cliff_cap(cliff_cap, cliff_peak_b, 6000 * MiB, 9000 * MiB);
+        CHECK(cliff_cap == 5500 * MiB);
+        CHECK(cliff_peak_b == 7736 * MiB);
+
+        // Once the external app exits and raw DXGI budget rebounds to 11227 MiB, the 5500 MiB cap clears.
+        CHECK(should_clear_wddm_cliff_cap(true, 11227 * MiB, cliff_cap, cliff_peak_b));
+    }
+
+    // 7b. #906a: RTX 3080 12 GB display GPU routine DWM trim with healthy margin re-baselines cleanly.
+    {
+        WddmCliffStepInput in{};
+        in.dxgi_ok = true;
+        in.peak_dxgi_budget = 11323 * MiB;
+        in.dxgi_budget = 10777 * MiB;
+        in.dxgi_usage = 8268 * MiB;
+        in.cuda_free = 3055 * MiB;
+        in.margin_bytes = 1040 * MiB;
+        const WddmCliffStepDecision d = evaluate_wddm_cliff_step(in);
+        CHECK(!d.budget_collapsed);
+        CHECK(!d.over_margin);
+        CHECK(d.next_peak_dxgi_budget == 10777 * MiB);
+    }
+
+    // 7c. #906b: RTX 5060 8 GB display GPU non-breach trim re-baselines cleanly, while a real follow-on
+    //     8 GB cliff at the same usage still triggers rollback and preserves the re-baselined peak.
+    {
+        WddmCliffStepInput dip{};
+        dip.dxgi_ok = true;
+        dip.peak_dxgi_budget = 7127 * MiB;
+        dip.dxgi_budget = 6558 * MiB;
+        dip.dxgi_usage = 4790 * MiB;
+        dip.cuda_free = 2337 * MiB;
+        dip.margin_bytes = 820 * MiB;
+        const WddmCliffStepDecision d1 = evaluate_wddm_cliff_step(dip);
+        CHECK(!d1.budget_collapsed);
+        CHECK(!d1.over_margin);
+        CHECK(d1.next_peak_dxgi_budget == 6558 * MiB);
+
+        WddmCliffStepInput cliff = dip;
+        cliff.peak_dxgi_budget = d1.next_peak_dxgi_budget;
+        cliff.dxgi_budget = 4600 * MiB;
+        cliff.cuda_free = 128 * MiB;
+        const WddmCliffStepDecision d2 = evaluate_wddm_cliff_step(cliff);
+        CHECK(d2.budget_collapsed);
+        CHECK(d2.over_margin);
+        CHECK(d2.next_peak_dxgi_budget == 6558 * MiB);
+    }
+
+    // 8. Cliff cap recovery and uint64_t overflow safety.
+    {
+        const uint64_t umax = std::numeric_limits<uint64_t>::max();
+        CHECK(!should_clear_wddm_cliff_cap(true, 7131 * MiB, 5372 * MiB, 7131 * MiB));
+        CHECK(!should_clear_wddm_cliff_cap(true, 7331 * MiB, 5372 * MiB, 7131 * MiB));
+        CHECK(should_clear_wddm_cliff_cap(true, 7387 * MiB, 5372 * MiB, 7131 * MiB));
+        CHECK(should_clear_wddm_cliff_cap(true, 11227 * MiB, 5372 * MiB, 7131 * MiB));
+        CHECK(!should_clear_wddm_cliff_cap(true, 11227 * MiB, 0, 7131 * MiB));
+        CHECK(!should_clear_wddm_cliff_cap(true, 11227 * MiB, 5372 * MiB, 0));
+        CHECK(!should_clear_wddm_cliff_cap(false, 11227 * MiB, 5372 * MiB, 7131 * MiB));
+        CHECK(!should_clear_wddm_cliff_cap(true, umax, 5372 * MiB, umax - 100 * MiB));
+        CHECK(should_clear_wddm_cliff_cap(true, umax, 5372 * MiB, umax - 256 * MiB));
+
+        WddmCliffStepInput ov_step{};
+        ov_step.dxgi_ok = true;
+        ov_step.peak_dxgi_budget = umax;
+        ov_step.dxgi_budget = umax - 1;
+        ov_step.dxgi_usage = umax;
+        ov_step.cuda_free = umax;
+        ov_step.margin_bytes = 512 * MiB;
+        const WddmCliffStepDecision ov_d = evaluate_wddm_cliff_step(ov_step);
+        CHECK(ov_d.over_margin);
+
+        WddmCliffRollbackInput ov_rb{};
+        ov_rb.dxgi_ok = true;
+        ov_rb.budget_collapsed = true;
+        ov_rb.peak_dxgi_budget = umax;
+        ov_rb.dxgi_budget = umax - 1;
+        ov_rb.dxgi_usage = umax;
+        ov_rb.cuda_free = umax;
+        ov_rb.margin_bytes = 512 * MiB;
+        ov_rb.target_cap_margin = 256 * MiB;
+        const WddmCliffRollbackDecision ov_r = evaluate_wddm_cliff_rollback(ov_rb);
+        CHECK(!ov_r.should_stop);
+    }
+}
+
+void test_wddm_prefill_kick_policy_904() {
+    // 1. Env parsing: auto/unset, off/false/no/0, on/true/yes, valid integers, clamping, strict rejections.
+    CHECK(parse_wddm_prefill_kick_env(nullptr) == -1);
+    CHECK(parse_wddm_prefill_kick_env("") == -1);
+    CHECK(parse_wddm_prefill_kick_env("   ") == -1);
+    CHECK(parse_wddm_prefill_kick_env("auto") == -1);
+    CHECK(parse_wddm_prefill_kick_env("AUTO") == -1);
+    CHECK(parse_wddm_prefill_kick_env("  Auto\t") == -1);
+
+    CHECK(parse_wddm_prefill_kick_env("0") == 0);
+    CHECK(parse_wddm_prefill_kick_env("off") == 0);
+    CHECK(parse_wddm_prefill_kick_env("OFF") == 0);
+    CHECK(parse_wddm_prefill_kick_env("false") == 0);
+    CHECK(parse_wddm_prefill_kick_env("no") == 0);
+
+    CHECK(parse_wddm_prefill_kick_env("on") == kDefaultWddmPrefillKickMs);
+    CHECK(parse_wddm_prefill_kick_env("true") == kDefaultWddmPrefillKickMs);
+    CHECK(parse_wddm_prefill_kick_env("yes") == kDefaultWddmPrefillKickMs);
+    CHECK(parse_wddm_prefill_kick_env(" YES ") == kDefaultWddmPrefillKickMs);
+
+    CHECK(parse_wddm_prefill_kick_env("1") == 1);
+    CHECK(parse_wddm_prefill_kick_env("4") == 4);
+    CHECK(parse_wddm_prefill_kick_env("25") == 25);
+    CHECK(parse_wddm_prefill_kick_env("  25  ") == 25);
+    CHECK(parse_wddm_prefill_kick_env("5000") == kMaxWddmPrefillKickMs);
+    CHECK(parse_wddm_prefill_kick_env("999999999999999999999999") == kMaxWddmPrefillKickMs);
+
+    CHECK(parse_wddm_prefill_kick_env("-5") == -1);
+    CHECK(parse_wddm_prefill_kick_env("12ms") == -1);
+    CHECK(parse_wddm_prefill_kick_env("+4") == -1);
+    CHECK(parse_wddm_prefill_kick_env("abc") == -1);
+
+    // 2. Policy resolution across auto, explicit disable, and explicit ms override.
+    CHECK(resolve_wddm_prefill_kick_ms({true, false, -1}) == kDefaultWddmPrefillKickMs);
+    CHECK(resolve_wddm_prefill_kick_ms({false, false, -1}) == 0);
+    CHECK(resolve_wddm_prefill_kick_ms({true, true, -1}) == 0);
+    CHECK(resolve_wddm_prefill_kick_ms({true, false, 0}) == 0);
+    CHECK(resolve_wddm_prefill_kick_ms({false, true, 12}) == 12);
+    CHECK(resolve_wddm_prefill_kick_ms({false, false, 5000}) == kMaxWddmPrefillKickMs);
+
+    // 3. Slow path with poll_interval == 0ms skips on_tick completely and wakes cleanly on notify.
+    {
+        std::mutex mtx;
+        std::condition_variable cv;
+        std::atomic<bool> done{false};
+        std::atomic<int> ticks{0};
+        std::thread producer([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                done.store(true, std::memory_order_release);
+            }
+            cv.notify_all();
+        });
+        wait_with_periodic_kick(mtx, cv, done, std::chrono::milliseconds(0), [&]() -> KickTick {
+            ticks.fetch_add(1, std::memory_order_acq_rel);
+            return KickTick::Continue;
+        });
+        producer.join();
+        CHECK(done.load(std::memory_order_acquire));
+        CHECK(ticks.load(std::memory_order_acquire) == 0);
+    }
+}
+
+void test_stage_lend_decode_policy() {
+    constexpr size_t kTailPad = 512;
+    constexpr size_t kGrain = 2 * MiB;
+
+    // 1. Strict opt-in env parsing: only exact "1" enables it.
+    CHECK(!parse_stage_lend_decode_env(nullptr));
+    CHECK(!parse_stage_lend_decode_env(""));
+    CHECK(!parse_stage_lend_decode_env("0"));
+    CHECK(!parse_stage_lend_decode_env("true"));
+    CHECK(!parse_stage_lend_decode_env("on"));
+    CHECK(!parse_stage_lend_decode_env("10"));
+    CHECK(!parse_stage_lend_decode_env(" 1"));
+    CHECK(!parse_stage_lend_decode_env("1 "));
+    CHECK(!parse_stage_lend_decode_env("2"));
+    CHECK(parse_stage_lend_decode_env("1"));
+
+    // 2. Typical 128 MiB narrow staging with ~1.7 MiB expert and 2 MiB VMM grain:
+    //    floor_target = 16 MiB, mapped_floor = up_to(16 MiB + 512, 2 MiB) = 18 MiB -> floor_bytes = 18 MiB - 512,
+    //    reclaiming 130 MiB - 18 MiB = 112 MiB of VMM pages during decode.
+    {
+        const size_t one_exp = 1750 * 1024;
+        const size_t floor = compute_stage_decode_floor_bytes(128 * MiB, one_exp, kTailPad, kGrain);
+        CHECK(floor == 18 * MiB - kTailPad);
+        CHECK(floor >= one_exp);
+        CHECK(floor < 128 * MiB);
+    }
+
+    // 3. Large single expert (> 16 MiB, e.g. 24 MiB): floor scales up to >= one_expert while still reclaiming >= 16 MiB.
+    {
+        const size_t huge_exp = 24 * MiB;
+        const size_t floor = compute_stage_decode_floor_bytes(128 * MiB, huge_exp, kTailPad, kGrain);
+        CHECK(floor == 26 * MiB - kTailPad);
+        CHECK(floor >= huge_exp);
+        CHECK(floor < 128 * MiB);
+
+        // Huge single expert close to stage_narrow (< 16 MiB savings): ineligible (0).
+        CHECK(compute_stage_decode_floor_bytes(32 * MiB, 24 * MiB, kTailPad, kGrain) == 0);
+        CHECK(compute_stage_decode_floor_bytes(128 * MiB, 120 * MiB, kTailPad, kGrain) == 0);
+    }
+
+    // 4. Tiny stage_narrow <= 16 MiB or insufficient (< 16 MiB) savings or invalid/overflowing inputs -> 0.
+    CHECK(compute_stage_decode_floor_bytes(16 * MiB, 2 * MiB, kTailPad, kGrain) == 0);
+    CHECK(compute_stage_decode_floor_bytes(8 * MiB, 2 * MiB, kTailPad, kGrain) == 0);
+    CHECK(compute_stage_decode_floor_bytes(30 * MiB, 2 * MiB, kTailPad, kGrain) == 0);  // mapped 32 - 18 = 14 MiB < 16 MiB
+    CHECK(compute_stage_decode_floor_bytes(32 * MiB, 2 * MiB, kTailPad, kGrain) == 18 * MiB - kTailPad);  // 34 - 18 = 16 MiB
+    CHECK(compute_stage_decode_floor_bytes(0, 2 * MiB, kTailPad, kGrain) == 0);
+    CHECK(compute_stage_decode_floor_bytes(128 * MiB, 0, kTailPad, kGrain) == 0);
+    CHECK(compute_stage_decode_floor_bytes(128 * MiB, 2 * MiB, kTailPad, 0) == 0);
+    CHECK(compute_stage_decode_floor_bytes(std::numeric_limits<size_t>::max(), 2 * MiB, kTailPad, kGrain) == 0);
+    CHECK(compute_stage_decode_floor_bytes(128 * MiB, std::numeric_limits<size_t>::max(), kTailPad, kGrain) == 0);
+
+    // 5. should_lend_stage_on_end_read() eligibility and every lifecycle guard.
+    StageLendEndReadInput base{};
+    base.allow_refill = true;
+    base.stage_lend_decode = true;
+    base.vmm = true;
+    base.split = false;
+    base.all_cached = false;
+    base.recording = false;
+    base.stage_lent = false;
+    base.stage_decode_lent = false;
+    base.in_read = false;
+    base.has_exp = true;
+    base.freeze_experts = false;
+    base.card_far = false;
+    base.ahead_slots = 0;
+    base.stage_decode_floor = 18 * MiB - kTailPad;
+    base.stage_mapped = 130 * MiB;
+    base.stage_tail_pad = kTailPad;
+    base.grain = kGrain;
+    CHECK(should_lend_stage_on_end_read(base));
+
+    auto reject_if = [&](auto mutate) {
+        StageLendEndReadInput t = base;
+        mutate(t);
+        CHECK(!should_lend_stage_on_end_read(t));
+    };
+    reject_if([](StageLendEndReadInput& t) { t.allow_refill = false; });
+    reject_if([](StageLendEndReadInput& t) { t.stage_lend_decode = false; });
+    reject_if([](StageLendEndReadInput& t) { t.vmm = false; });
+    reject_if([](StageLendEndReadInput& t) { t.split = true; });
+    reject_if([](StageLendEndReadInput& t) { t.all_cached = true; });
+    reject_if([](StageLendEndReadInput& t) { t.recording = true; });
+    reject_if([](StageLendEndReadInput& t) { t.stage_lent = true; });
+    reject_if([](StageLendEndReadInput& t) { t.stage_decode_lent = true; });
+    reject_if([](StageLendEndReadInput& t) { t.in_read = true; });
+    reject_if([](StageLendEndReadInput& t) { t.has_exp = false; });
+    reject_if([](StageLendEndReadInput& t) { t.freeze_experts = true; });
+    reject_if([](StageLendEndReadInput& t) { t.card_far = true; });
+    reject_if([](StageLendEndReadInput& t) { t.ahead_slots = 4; });
+    reject_if([](StageLendEndReadInput& t) { t.stage_decode_floor = 0; });
+    reject_if([](StageLendEndReadInput& t) { t.grain = 0; });
+    reject_if([](StageLendEndReadInput& t) { t.stage_mapped = 18 * MiB; });   // already at floor
+    reject_if([](StageLendEndReadInput& t) { t.stage_mapped = 16 * MiB; });   // below floor
+
+    // 6. stage_needs_restore_for_bytes(): fast path when not decode-lent, floor-fitting vs overflow when lent.
+    const size_t floor_bytes = 18 * MiB - kTailPad;
+    CHECK(!stage_needs_restore_for_bytes(/*decode_lent=*/false, floor_bytes, 64 * MiB, kTailPad));
+    CHECK(!stage_needs_restore_for_bytes(/*decode_lent=*/true, floor_bytes, 4 * MiB, kTailPad));
+    CHECK(!stage_needs_restore_for_bytes(/*decode_lent=*/true, floor_bytes, floor_bytes + kTailPad, kTailPad));
+    CHECK(stage_needs_restore_for_bytes(/*decode_lent=*/true, floor_bytes, floor_bytes + kTailPad + 1, kTailPad));
+    CHECK(stage_needs_restore_for_bytes(/*decode_lent=*/true, floor_bytes, 64 * MiB, kTailPad));
+    // Default tail_pad=0 overload still works cleanly.
+    CHECK(!stage_needs_restore_for_bytes(/*decode_lent=*/true, floor_bytes, floor_bytes));
+    CHECK(stage_needs_restore_for_bytes(/*decode_lent=*/true, floor_bytes, floor_bytes + 1));
+
+    // 7. split_widen_stage_cut(): Turn 1 lend -> Turn 2 widen -> narrow -> lend must leave stage_cut_ == 0.
+    {
+        // Normal widen when not decode-lent (decode_restore_bytes == 0): entire shrink goes to wide_cut.
+        const WidenStageCutSplit s_plain = split_widen_stage_cut(384 * MiB, 0, /*narrow_restored=*/true);
+        CHECK(s_plain.decode_restore_cut == 0);
+        CHECK(s_plain.wide_cut == 384 * MiB);
+
+        // Turn 1 lend freed 112 MiB ([18 MiB, 130 MiB)); Turn 2 widens from 18 MiB to 514 MiB (+496 MiB total:
+        // 112 MiB decode_restore + 384 MiB wide_extra). Suppose cache shrinks 496 MiB to fund it:
+        // only 384 MiB belongs in stage_cut_ (reclaimed by narrow_stage()); the 112 MiB is reclaimed by lend!
+        const size_t decode_restore_bytes = 112 * MiB;
+        const size_t wide_extra_bytes = 384 * MiB;
+        size_t stage_cut = 0;
+        const WidenStageCutSplit s_turn2 =
+            split_widen_stage_cut(decode_restore_bytes + wide_extra_bytes, decode_restore_bytes,
+                                  /*narrow_restored=*/true);
+        CHECK(s_turn2.decode_restore_cut == decode_restore_bytes);
+        CHECK(s_turn2.wide_cut == wide_extra_bytes);
+        stage_cut += s_turn2.wide_cut;
+
+        // narrow_stage() unmaps [130 MiB, 514 MiB) -> frees 384 MiB and regrows cache by 384 MiB -> stage_cut == 0.
+        const size_t narrow_grow = std::min(stage_cut, wide_extra_bytes);
+        stage_cut -= narrow_grow;
+        CHECK(stage_cut == 0);
+
+        // Next lend_stage_for_decode() unmaps [18 MiB, 130 MiB) -> frees 112 MiB -> regrows cache by 112 MiB;
+        // stage_cut stays 0 so subsequent decode step_impl() never repeatedly triggers narrow_stage().
+        const size_t lend_grow = decode_restore_bytes;
+        if (stage_cut > 0 && lend_grow > 0) stage_cut -= std::min(stage_cut, lend_grow);
+        CHECK(stage_cut == 0);
+
+        // Partial shrink (free VRAM already covered part of want; shrunk < decode_restore_bytes):
+        // wide_cut must saturate to 0, never underflow.
+        const WidenStageCutSplit s_partial = split_widen_stage_cut(64 * MiB, 112 * MiB, /*narrow_restored=*/true);
+        CHECK(s_partial.decode_restore_cut == 64 * MiB);
+        CHECK(s_partial.wide_cut == 0);
+
+        // OOM during [floor, narrow) restore (narrow_restored == false): all shrunk bytes are returned directly
+        // on rollback and wide_cut is 0 so zero residual stage_cut_ leaks.
+        const WidenStageCutSplit s_oom = split_widen_stage_cut(496 * MiB, 112 * MiB, /*narrow_restored=*/false);
+        CHECK(s_oom.decode_restore_cut == 496 * MiB);
+        CHECK(s_oom.wide_cut == 0);
+
+        // Defensive deduct in lend_stage_for_decode() if any residual stage_cut_ remained from partial narrow headroom.
+        size_t residual_cut = 32 * MiB;
+        const size_t actual_lend_grow = 112 * MiB;
+        residual_cut -= std::min(residual_cut, actual_lend_grow);
+        CHECK(residual_cut == 0);
+
+        // Merged async_return_ reclaim: regular loan_reclaim (384 MiB) + decode_freed (112 MiB) = 496 MiB.
+        // If headroom caps grow to 420 MiB (>= 384 MiB loan_reclaim), residual stage_cut_ MUST be 0 (never carry
+        // decode_freed remainder into stage_cut_!). If grow < loan_reclaim (e.g. 300 MiB), residual is 84 MiB.
+        CHECK(residual_stage_cut_after_merged_reclaim(384 * MiB, 496 * MiB) == 0);
+        CHECK(residual_stage_cut_after_merged_reclaim(384 * MiB, 420 * MiB) == 0);
+        CHECK(residual_stage_cut_after_merged_reclaim(384 * MiB, 384 * MiB) == 0);
+        CHECK(residual_stage_cut_after_merged_reclaim(384 * MiB, 300 * MiB) == 84 * MiB);
+        CHECK(residual_stage_cut_after_merged_reclaim(0, 64 * MiB) == 0);
+        CHECK(residual_stage_cut_after_merged_reclaim(0, 0) == 0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1179,9 +1733,13 @@ int main() {
     test_dynamic_kv_growth_and_vpool_max_vram_758();
     test_reclaimable_cache_headroom_max_vram_758();
     test_parse_max_vram_mib_strict_758();
+    test_engine_ledger_includes_subsystem_vram_794();
     test_wddm_8gb_secondary_request_floor_guard();
     test_wait_with_periodic_kick();
     test_wddm_shared_guard_and_linux_uma_cap();
+    test_wddm_cliff_step_and_recovery_818_849();
+    test_wddm_prefill_kick_policy_904();
+    test_stage_lend_decode_policy();
     if (failed) {
         std::fprintf(stderr, "poly_vram_budget_test: %d failed\n", failed);
         return 1;

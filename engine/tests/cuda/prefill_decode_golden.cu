@@ -71,10 +71,12 @@ template <int T> __global__ void decode_probe_kernel(const uint8_t* __restrict__
     const int b = i / nsub(T), ib = i % nsub(T);
     constexpr int NW = raw_words(T) > 5 ? raw_words(T) : 5;
     uint32_t raw[NW] = {};
+    uint32_t q[8] = {};
+    float s0 = 0, s1 = 0;
+#if defined(__HIPCC__) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750)   // clang also parses this body for the host
     load_unit<T>(blocks + (size_t) b * block_bytes(T), ib, raw);
-    uint32_t q[8];
-    float s0, s1;
     convert<T>(raw, (const uint8_t*) grid_src<T>(), kv, q, s0, s1, sg);
+#endif
     uint32_t* o = out + (size_t) i * 10;
 #pragma unroll
     for (int k = 0; k < 8; ++k) o[k] = q[k];

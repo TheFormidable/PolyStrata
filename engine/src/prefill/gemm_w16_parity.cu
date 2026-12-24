@@ -82,13 +82,19 @@ int main() {
         ws.push_back(w);
     }
     int64_t max_k = 0, max_n = 0;
-    for (const Weight& w : ws) { if (w.s.K > max_k) max_k = w.s.K; if (w.s.N > max_n) max_n = w.s.N; }
+    for (const Weight& w : ws) { if (w.s.K > max_k) max_k = w.s.K; if (w.s.production && w.s.N > max_n) max_n = w.s.N; }
     const int64_t Ts[] = {16, 64, 512, 4096};
     const int64_t Tmax = 4096;
+    // The output head (248320 rows, outside the verdict) keeps its own row stride and stops at Thead tokens: with every
+    // buffer sized for it at Tmax, Y0 and Y1 took 4.07 GB each and the test did not fit an 8 GB card.
+    const int64_t Thead = 512;
+    int64_t y_elems = Tmax * max_n;
+    for (const Weight& w : ws)
+        if (!w.s.production && Thead * w.s.N > y_elems) y_elems = Thead * w.s.N;
     uint16_t* X = nullptr;
     float* Y[2] = {nullptr, nullptr};
-    if (!ok(cudaMalloc((void**) &X, (size_t) Tmax * max_k * 2), "X") || !ok(cudaMalloc((void**) &Y[0], (size_t) Tmax * max_n * 4), "Y0") ||
-        !ok(cudaMalloc((void**) &Y[1], (size_t) Tmax * max_n * 4), "Y1"))
+    if (!ok(cudaMalloc((void**) &X, (size_t) Tmax * max_k * 2), "X") || !ok(cudaMalloc((void**) &Y[0], (size_t) y_elems * 4), "Y0") ||
+        !ok(cudaMalloc((void**) &Y[1], (size_t) y_elems * 4), "Y1"))
         return 1;
     fill_f16<<<(unsigned) ((Tmax * max_k + 255) / 256), 256, 0, st>>>((__half*) X, Tmax * max_k, 17u, 2.0f);
     if (!ok(cudaStreamSynchronize(st), "fill")) return 1;
@@ -96,22 +102,24 @@ int main() {
     int bad = 0, bad_other = 0, checked = 0;
     for (const Weight& w : ws) {
         for (const int64_t T : Ts) {
+            if (!w.s.production && T > Thead) continue;
+            const int64_t ld = w.s.production ? max_n : w.s.N;
             std::vector<uint8_t> out[2];
             for (int on = 0; on < 2; ++on) {
                 setenv("STRATA_PF_W16_CACHE_MIB", on ? "auto" : "0", 1);
                 strata::prefill::Gemm gemm;          // a fresh one reads the variable at its first native()
                 std::string err;
                 if (!gemm.init(st, scratch_elems, err)) { std::printf("FAIL: %s\n", err.c_str()); return 1; }
-                cudaMemset(Y[on], 0xff, (size_t) T * max_n * 4);
+                cudaMemset(Y[on], 0xff, (size_t) T * ld * 4);
                 for (int rep = 0; rep < (on ? 2 : 1); ++rep)   // cached: the first call fills the cache, the second reads it
-                    gemm.native(X, qts[w.s.qt].type, w.dev, Y[on], T, w.s.N, w.s.K, max_n, 0.0f);
+                    gemm.native(X, qts[w.s.qt].type, w.dev, Y[on], T, w.s.N, w.s.K, ld, 0.0f);
                 if (!ok(cudaStreamSynchronize(st), "run") || !ok(cudaDeviceSynchronize(), "device")) return 1;
-                out[on].resize((size_t) T * max_n * 4);
+                out[on].resize((size_t) T * ld * 4);
                 cudaMemcpy(out[on].data(), Y[on], out[on].size(), cudaMemcpyDeviceToHost);
             }
             long long diff = 0;
             for (int64_t r = 0; r < T; ++r)
-                if (std::memcmp(&out[0][(size_t) r * max_n * 4], &out[1][(size_t) r * max_n * 4], (size_t) w.s.N * 4) != 0) ++diff;
+                if (std::memcmp(&out[0][(size_t) r * ld * 4], &out[1][(size_t) r * ld * 4], (size_t) w.s.N * 4) != 0) ++diff;
             const bool fits = w.s.N * w.s.K <= scratch_elems;
             if (w.s.production) ++checked;
             if (diff || !w.s.production)

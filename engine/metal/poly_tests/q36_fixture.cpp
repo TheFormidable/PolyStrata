@@ -8,6 +8,7 @@ int main(int argc,char** argv){
  const ggml_type qt=argc==3&&std::string(argv[2])=="q4"?GGML_TYPE_Q4_K:argc==3&&std::string(argv[2])=="q6"?GGML_TYPE_Q6_K:GGML_TYPE_Q8_0;
  auto* ctx=ggml_init({32*1024*1024,nullptr,false});auto* file=gguf_init_empty();
  gguf_set_val_str(file,"general.architecture","qwen35moe");
+ gguf_set_val_f32(file,"qwen35moe.attention.layer_norm_rms_epsilon",1e-6f);
  auto num=[&](const char* k,int n){gguf_set_val_u32(file,(std::string("qwen35moe.")+k).c_str(),n);};
  for(auto kv:std::vector<std::pair<const char*,int>>{{"block_count",3},{"embedding_length",256},{"attention.head_count",1},
  {"attention.head_count_kv",1},{"attention.key_length",256},{"attention.value_length",256},{"expert_count",4},{"expert_used_count",2},

@@ -8,6 +8,7 @@ its file cache keep), a pack that does not fit streams its experts from the SSD 
 """
 from __future__ import annotations
 
+import os
 import platform
 import re
 import subprocess
@@ -218,7 +219,7 @@ def mac_problems(info: dict, need_compiler: bool = True) -> list[str]:
     """What stops the setup on this Mac (each with what to do). The app brings a ready-made engine and compiles nothing:
     need_compiler=False leaves the Command Line Tools out."""
     p = []
-    if not info["arm64"]:
+    if not info["arm64"] and os.environ.get("STRATA_INTEL_MAC") != "1":      # opt-in: docs/MAC_INTEL_CUDA.md
         p.append(f"this Mac has an Intel CPU ({info['chip']}): the Metal engine needs Apple Silicon (M1 or newer)")
     if macos_tuple(info["macos"]) < MIN_MACOS:
         p.append(f"macOS {info['macos'] or '?'}: the Metal engine needs macOS {MIN_MACOS[0]} or newer (System Settings "

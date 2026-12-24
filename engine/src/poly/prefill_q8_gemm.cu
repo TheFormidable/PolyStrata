@@ -23,7 +23,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-#if defined(CUDART_VERSION) && CUDART_VERSION >= 12000
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12000 && !defined(STRATA_CUDA_NO_TMA)   // (Intel Mac: clang 19 stops at PTX 8.5, TMA to shared needs 8.6)
 #include <cuda.h>
 #define STRATA_PREFILL_Q8_HAVE_TMA_HDR 1
 #endif
@@ -67,6 +67,7 @@ size_t scale_plane_bytes(int64_t rows, int64_t cols) noexcept {
 }
 
 bool q8_tc_enabled() noexcept {
+    if (!q8_tc_device_supported()) return false;
     const int ov = g_q8_tc_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov > 0;
     static const bool env_on = []() {

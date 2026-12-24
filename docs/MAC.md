@@ -1,7 +1,7 @@
 # PolyStrata on a Mac (Apple Silicon, Metal)
 
 This page is for people with an Apple Silicon Mac (M1 or newer). PolyStrata runs there on its own Metal engine: the NVIDIA kernels
-are replaced by Metal ones (`engine/metal/`), and the host code and the server are the PC's. Intel Macs cannot run it.
+are replaced by Metal ones (`engine/metal/`), and the host code and the server are the PC's. Intel Macs are not supported by this Metal build or the normal Mac installer. An experimental Intel-macOS + NVIDIA/XNU-NVG CUDA path is tracked separately in [MAC_INTEL_CUDA.md](MAC_INTEL_CUDA.md); it is not yet a supported PolyStrata build.
 
 > **On this page:** [What you need](#what-you-need) · [Install](#install) · [Defaults](#defaults-and-options) ·
 > [Gyro](#gyro-s-and-gyro-m-agentionais-trellis-experts) · [Measured](#measured-m5-max-128-gb) · [Limits](#limits-this-version) ·

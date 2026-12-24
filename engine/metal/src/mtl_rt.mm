@@ -234,8 +234,16 @@ int Context::compile_try(const std::vector<std::string>& files, const std::strin
     } else {
         o.fastMathEnabled = fast_math;
     }
+    // STRATA_METAL_TRACE_COMPILE=1: name every library and pipeline before and after its compile, to find a stuck one
+    const bool trace = std::getenv("STRATA_METAL_TRACE_COMPILE") != nullptr;
+    std::string traced;
+    if (trace) {
+        for (const auto& f : files) traced += " " + f;
+        std::fprintf(stderr, "mtl: compile library begin:%s\n", traced.c_str());
+    }
     NSError* err = nil;
     id<MTLLibrary> lib = [impl_->dev newLibraryWithSource:[NSString stringWithUTF8String:src.c_str()] options:o error:&err];
+    if (trace) std::fprintf(stderr, "mtl: compile library %s:%s\n", lib ? "done" : "failed", traced.c_str());
     if (!lib) {
         if (why) *why = err ? [[err localizedDescription] UTF8String] : "unknown";
         return -1;
@@ -274,10 +282,13 @@ Pipeline Context::pipeline(int lib, const std::string& fn, const Constants& c) {
     MTLComputePipelineDescriptor* d = [MTLComputePipelineDescriptor new];
     d.computeFunction = f;
     d.supportIndirectCommandBuffers = YES;
+    const bool trace = std::getenv("STRATA_METAL_TRACE_COMPILE") != nullptr;
+    if (trace) std::fprintf(stderr, "mtl: pipeline begin: %s\n", fn.c_str());
     id<MTLComputePipelineState> ps = [impl_->dev newComputePipelineStateWithDescriptor:d
                                                                                options:MTLPipelineOptionNone
                                                                             reflection:nil
                                                                                  error:&err];
+    if (trace) std::fprintf(stderr, "mtl: pipeline %s: %s\n", ps ? "done" : "failed", fn.c_str());
     if (!ps) {
         std::fprintf(stderr, "mtl: pipeline %s: %s\n", fn.c_str(), [[err localizedDescription] UTF8String]);
         std::exit(3);

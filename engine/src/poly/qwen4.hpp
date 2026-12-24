@@ -78,6 +78,7 @@ protected:
     bool fuse_draft_after_window(const int32_t* w, int t) override;
     void on_fused_draft_synced() override;
     bool can_draft_extend() const override;
+    bool solo_df2_chain_tuned() const override;
     int draft_extend(int32_t anchor2, int offset, int32_t* toks, float* probs) override;
     bool is_dmtp_active() const override { return dmtp_ != nullptr; }
 #if !defined(STRATA_GPU_METAL)
@@ -88,7 +89,26 @@ protected:
     bool ro_verify_active(int t) const override;
     void alloc_ro_verify() override;
     void commit_ro_verify(int n) override;
+    bool batch_df2_configured() const override;
+    int batch_window_rows_cap() const override;
+    bool ro_step_verify_supported() const override;
+    void ensure_ro_step_verify() override;
+    void ensure_ro_step_mini_tree() override;
+    void prepare_batch_mini_trees(const int* seqs, const PolyTreeSpec* trees, int n) override;
+    void fill_batch_kv_at(const long long* kv_at_host, int total_rows) override;
+    void commit_ro_step_verify(const int* seqs, const int32_t* tokens, const int* tok_off, const int* counts,
+                               const int64_t* pos0, const int* kept, int n,
+                               const PolyCommitPath* paths = nullptr) override;
     bool supports_batch_df2() const override;
+    bool draft_batch_blocks(const int* seqs, const int32_t* anchors, int n,
+                            int32_t* drafts_out, float* probs_out, int stride, int* counts_out,
+                            int max_drafts_cap = 0) override;
+    bool supports_batch_mini_tree() const override;
+    int batch_mini_tree_m() const override;
+    int batch_mini_tree_width() const override;
+    bool draft_batch_mini_trees(const int* seqs, const int32_t* anchors, int n,
+                                int32_t* drafts_out, float* probs_out, int stride, int* counts_out,
+                                PolyTreeSpec* trees_out, int max_drafts_cap = 0) override;
     int batch_df2_max_rows() const override;
     int batch_df2_block_size() const override;
     bool batch_df2_slot_ready(int seq) const override;
@@ -103,6 +123,7 @@ protected:
     bool tree_verify_supported() const override;
     const PolyTreeSpec* block_tree() const override;
     bool tree_verify_active(int t) const override;
+    float tree_depth_decay() const override { return std::clamp(tree_decay_, 0.50f, 1.0f); }
     void prepare_tree_verify(const PolyTreeSpec& tree) override;
     void commit_ro_verify_tree(int n, const PolyCommitPath& path) override;
 #endif
@@ -110,7 +131,14 @@ protected:
     void on_trunk_done(int64_t pos0, int n) override;
     void on_eval_done(int64_t pos0, int n) override;
     void on_read_done(int64_t pos0, int n) override;
+    void on_co_read_begin(int lead, int64_t lead_pos0, int lead_n, const CoRead* co, int n_co) override;
+    void on_co_read_done() override;
+    void on_co_read_abort() override;
     void on_end_read() override;
+#if defined(STRATA_GPU_METAL)
+    size_t metal_end_read_scratch_bytes() const noexcept override;
+    void release_metal_end_read_scratch() override;
+#endif
     void set_prompt_end_hint(int64_t end_pos) override { prompt_end_hint_ = end_pos; }
     void on_keep(int64_t pos0, int n) override;
     void on_keep_replay(bool active) override;
@@ -119,7 +147,16 @@ protected:
     void kv_layout_changed() override;
     void kv_to_host(int64_t pos) override;
     void restore_whole_from_host(int64_t pos);
-    void on_before_step(const int* seqs, int n) override;
+    using Engine::on_before_step;
+    void on_before_step(const int* seqs, int n, bool with_guesses) override;
+    void on_after_step(const int* seqs, const int64_t* pos0, int n) override;
+    void on_step_abort() override;
+    bool step_captures_taps() const override;
+    void on_before_step_windows(const int* seqs, int n) override;
+    void on_step_windows_launched(const int* seqs, const int64_t* pos0, const int* counts, int n) override;
+    void on_keep_step(const int* seqs, const int64_t* pos0, const int* tok_off, const int* kept, int n,
+                      const PolyCommitPath* paths = nullptr) override;
+    void on_abandon_step() override;
     void on_drop_recordings() override;
     void on_keep_truncate(int64_t new_pos, int kept, int win) override;
     void on_after_keep(int64_t new_pos) override;
@@ -131,6 +168,13 @@ protected:
     void on_graph_launch() override;
     void on_whole_window_graph_launch() override;
     void on_loaded() override;
+#if defined(STRATA_GPU_METAL)
+    bool head_slices_aligned_8() const override {
+        return !(mtp_head_rows_ > 0 && !mtp_dvocab_ && (mtp_head_rows_ % 8) != 0) &&
+               !(dmtp_slice_rows_ > 0 && (dmtp_slice_rows_ % 8) != 0) &&
+               !(df2_slice_rows_ > 0 && (df2_slice_rows_ % 8) != 0);
+    }
+#endif
     size_t shrink_arch_host_ram(size_t target_bytes) override;
     bool has_output_norm() const override { return false; }
     int draft_h_floats() const override { return hc_dim_; }
@@ -142,6 +186,11 @@ protected:
     void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out) override;
     bool try_mtp_chain_draft(int32_t token, int i, float* prob, int32_t* out_tok) override;
     size_t recurrent_floats() const override;
+    void init_state_layout() override;
+    size_t recurrent_device_floats() const override;
+    bool compact_gdn_state_bf16() const override { return gdn_state_bf16_; }
+    void unpack_saved_state(uint8_t* raw_dst) const override;
+    void pack_load_state(const uint8_t* raw_src, uint8_t* dev_dst) const override;
     bool snaps_spread() const override { return !full_snaps_; }
     bool bells() const override {
 #if defined(STRATA_GPU_METAL)
@@ -222,6 +271,15 @@ protected:
     bool has_cow_prefix(uint64_t id) const override;
     size_t cow_prefix_bytes(uint64_t id) const override;
     void release_cow_prefix(uint64_t id) override;
+#if defined(STRATA_GPU_METAL)
+    bool supports_kv_cow_prefix() const override;
+    int64_t kv_cow_idx_block() const override;
+    int64_t kv_cow_min_len() const override;
+    void sync_kv_stream_for_cow() override;
+    bool export_kv_cow_row_spans(uint64_t id, int64_t at, size_t piece_rows,
+                                 std::vector<KvCowRawSpan>& out,
+                                 std::vector<uint8_t>& aux_out) const override;
+#endif
     void reserve_cold(const int* seqs, const int* tokens, int n) override;
     bool supports_moe_agg() const override { return true; }
     int agg_tail_state_floats() const override { return hc_; }
@@ -229,6 +287,7 @@ protected:
     bool agg_can_defer_tail(int il) const override;
     void agg_set_deferred_tail(bool active, const float* tail_state) override;
     void layer_head(Layer& L, int il, int n) override;
+    bool layer_head_pack(Layer& L, int il, const Pack& pk, float* pack_r) override;
     void layer_tail(Layer& L, int il, int n) override;
     bool can_defer_step(int il) const override;
     void apply_deferred(int prev_il, int prev_pass, int cur_il, const float* def, int n) override;
@@ -264,6 +323,7 @@ protected:
     }
 #if defined(STRATA_GPU_METAL)
     bool allow_planar_q8_tensor(const std::string& name) const override;
+    void maybe_repack_planar_q8_k8() override;
     bool moe_parallel_wave(Layer& L, int il, int n) override;
 #endif
     void moe_shared(const Layer& L, int il, int n) override;
@@ -330,7 +390,9 @@ private:
 
         // GDN state
         float* past = nullptr;     ///< 3 * conv_dim in state_
-        float* s = nullptr;        ///< v_heads * s_dim * s_dim in state_
+        float* s = nullptr;        ///< v_heads * s_dim * s_dim (FP32) or half that in float-units (BF16) in state_
+        size_t logical_past_off = 0;  ///< float offset of past in logical FP32 checkpoint buffer
+        size_t logical_s_off = 0;     ///< float offset of S.s in logical FP32 checkpoint buffer
 
         // QSA / full attention state
         float* idx_raw_ring = nullptr;   ///< seq_alloc: 32 * idx_dim floats
@@ -364,6 +426,13 @@ private:
         int seg_idx = -1;
         int gdn_ro_idx = -1;
         int qsa_ro_idx = -1;
+#if defined(STRATA_GPU_METAL)
+        size_t kc_buf_idx = SIZE_MAX;
+        size_t ks_buf_idx = SIZE_MAX;
+        size_t vc_buf_idx = SIZE_MAX;
+        size_t vs_buf_idx = SIZE_MAX;
+        size_t idx_pool_buf_idx = SIZE_MAX;
+#endif
     };
 
     /// The planes of a layer's K/V rows for the active KV format: VRAM array, pinned mirror and row bytes
@@ -486,10 +555,11 @@ private:
 
     GrWeights load_gr(int il, const char* prefix, bool need_inject);
     Dev load_hc_norm(const TensorInfo* t, const std::string& name);
-    void gr_read(const GrWeights& w, const float* r_in, float* out_mixed, void* out_xq, float* out_inj, int n);
+    void gr_read(const GrWeights& w, const float* r_in, float* out_mixed, void* out_xq, float* out_inj, int n,
+                 void** out_xh = nullptr, bool use_cached_part_ss = false);
     void gr_read_after_write(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                              float* out_mixed, void* out_xq, float* out_inj, int n,
-                             const Q4GrMoeCombine* moe_combine = nullptr);
+                             const Q4GrMoeCombine* moe_combine = nullptr, void** out_xh = nullptr);
     /// A prompt batch's HC up projection and gate mean as one kernel (q4_gr_up_mean_tc): the FP32 gate is never
     /// written.  The norm before it wrote gr_inv_; false, nothing done, where it does not apply.
     /// rs / w_norm: in place of gr_inv_ and the norm's weights (--hc-fp8's path passes xn as r, and ones).
@@ -502,10 +572,16 @@ private:
     bool try_gr_hc_fp8(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                        float* out_mixed, void* out_xq, float* out_inj, int n);
 #if defined(STRATA_GPU_METAL)
+    bool try_gr_a10(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
+                    float* out_mixed, void* out_xq, float* out_inj, int n, void** out_xh = nullptr,
+                    bool use_cached_part_ss = false);
     bool can_sh_gu_swiglu_q8(const Layer& L, int il, int n) const;
     bool can_sh_lin_pair_wave(const Layer& L, int il, int n) const;
     bool can_moe_parallel_wave(const Layer& L, int il, int n) const;
+    bool can_moe_a10(const Layer& L, int il, int n) const;
+    bool a10_ffn_skips_xq(const Layer& L, int il, int n) const;
     bool launch_sh_gu_swiglu_q8(const Layer& L, int il, int n);
+    void router_scores_wave(const Layer& L, int n, const void* x_h);
 #endif
     // r_xn (SYCL): xn is not in memory; the gate mean makes it again from r_xn, gr_inv_ and w.norm.  r_fused (CUDA):
     // a prompt batch's up projection and gate mean as one kernel (gr_up_fused()), the norm having written gr_inv_.
@@ -538,7 +614,7 @@ private:
     void attn_rows(Block& B, CacheSlot& S, int il, int n, bool store_only = false);
     void attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_done = false, bool k_rope_done = false);
     void idx_store_pool(Block& B, CacheSlot& S, int64_t pos, int n);
-    bool lin_mixed(const Dev* const* ws, float* const* ys, int count, int n);
+    bool lin_mixed(const Dev* const* ws, float* const* ys, int count, int n, const void* xh_in = nullptr);
     void start_ple_warmer();
     void stop_ple_warmer();
     size_t drop_ple_pages(size_t target_bytes = SIZE_MAX);
@@ -586,15 +662,28 @@ private:
     }
     void idx_store_pool_raw(const float* idx_kraw, const float* w_k_norm, float* idx_raw_ring, void* idx_pool,
                             int idx_block, int64_t pos, int64_t turn0, int rows,
-                            const long long* at = nullptr, const int32_t* block_axes = nullptr) const;
+                            const long long* at = nullptr, const int32_t* block_axes = nullptr
+#if defined(STRATA_GPU_METAL)
+                            , int32_t pfx_blocks = 0
+#endif
+                            ) const;
     void qsa_score_pool(const float* idx_q, const void* pool_base, float* score, int score_stride,
-                        int max_blocks, int idx_block, int64_t pos, int rows, const long long* at = nullptr) const;
+                        int max_blocks, int idx_block, int64_t pos, int rows, const long long* at = nullptr
+#if defined(STRATA_GPU_METAL)
+                        , const QsaKv2Seg* pfx = nullptr, bool uniform_committed = false
+#endif
+                        ) const;
 #if defined(STRATA_GPU_METAL)
     static bool metal_idx_pool_fp16_enabled() noexcept;
     static bool metal_gpu_ple_enabled() noexcept;
     static bool metal_mtp_chain_enabled() noexcept;
     static int metal_mtp_chain_k() noexcept;
     static bool metal_df2_fuse_next_enabled() noexcept;
+    static bool kv_cow_env_enabled() noexcept;
+    bool kv_cow_eligible_at_alloc() const noexcept;
+    int64_t uniform_qsa_idx_block() const noexcept;
+    QsaKv2Seg kv2seg_of(int seq, const CacheSlot& S) const noexcept;
+    static const QsaKv2Seg* kv2seg_ptr(const QsaKv2Seg& seg) noexcept { return seg.pfx_len > 0 ? &seg : nullptr; }
     void drop_qwen4_metal_graphs();
 #endif
 
@@ -622,6 +711,8 @@ private:
     size_t kv_rs_ = 0;
     size_t extra_bytes_ = 0;
     size_t ple_extra_off_ = 0;
+    size_t ple_logical_off_ = 0;
+    bool gdn_state_bf16_ = false;
     GdnMmaControl gdn_mma_;
     int chunk_ = 1;
 
@@ -690,7 +781,13 @@ private:
     bool gr_deferred_write_ = false;
     bool gr_deferred_moe_combine_ = false;
     const float* gr_deferred_inj_ptr_ = nullptr;
+    bool gr_part_ss_valid_ = false;
+    int gr_part_ss_rows_ = 0;
     int sh_gu_mode_ = 0;               // 0=none, 1=sh_q8_ ready (fused ids_gu_swiglu), 2=g_/u_ ready (lin_pair)
+    void* attn_xh_ = nullptr;          // cached FP16 xn_ passed from gr_a10(hc_attn) to gdn()/attn()
+    bool attn_xq_skipped_ = false;     // true when hc_attn skipped Q8_1 quantization for dense_a10 / dense_simt_k8
+    void* ffn_xh_ = nullptr;           // cached FP16 xn_ passed from gr_a10(hc_ffn) / Wave 1 (sh_gu) to Wave 3 (moe_a10_gu)
+    bool ffn_xq_skipped_ = false;      // true when gr_read_after_write(hc_ffn) skipped Q8_1 quantization for moe_a10
     bool all_layers_moe_combine_ok_ = false;
     PleWarmer ple_warmer_;
     std::unique_ptr<Workers> ple_workers_;   ///< PLE row-gather pool: faults the table at a higher queue depth
@@ -837,6 +934,9 @@ private:
     bool df2_tap_block_input_ = false;
     float* h_df2_ring_ = nullptr;
     float* d_df2_ring_ = nullptr;   ///< Metal UMA device pointer aliasing h_df2_ring_ (0 extra RAM)
+    static bool compact_idx_save_enabled() noexcept;
+    bool compact_idx_slot(const Block& B) const noexcept;
+    bool any_compact_idx_slot() const noexcept;
     float* d_df2_stage_ = nullptr;
     float* d_df2_backup_ = nullptr;
     void* ev_df2_tap_ = nullptr;
@@ -881,6 +981,62 @@ private:
     void on_before_step_multi() override;
     void on_keep_step_multi(const int* seqs, const int64_t* pos0, const int* first,
                             const int* kept, const int* rows, int n_seqs) override;
+
+    // Concurrent multi-sequence DFlash2 state (opt-in STRATA_POLY_BATCH_DF2=1 on Metal, all-cached opt_.batch > 0).
+    struct Df2SeqState {
+        int64_t synced_pos = -1;
+        int64_t warm_tokens = 0;
+        int64_t pending_pos0 = 0;
+        int pending_n = 0;
+        int pending_row_off = 0;
+        bool pending_from_batch = false;
+    };
+    std::vector<Df2SeqState> df2_seqs_;
+    float* df2_batch_landing_ = nullptr;
+    struct CoDf2Entry {
+        int seq = -1;
+        int64_t start_pos = 0;
+        int64_t end_pos = 0;
+        int64_t keep_start = 0;
+        int64_t keep_n = 0;
+        size_t row_base = 0;
+    };
+    std::vector<CoDf2Entry> co_df2_seqs_;
+    float* co_df2_h_buf_ = nullptr;
+    float* co_df2_d_buf_ = nullptr;
+    float* co_df2_dev_buf_ = nullptr;
+    size_t co_df2_dev_cap_rows_ = 0;
+    bool co_df2_active_ = false;
+    bool co_df2_deferred_upload_ = false;
+    bool df2_step_capture_ = false;
+    bool df2_tap_ev_pre_recorded_ = false;
+    struct BatchEarlyCommitState {
+        bool active = false;
+        int n = 0;
+        int seqs[DFlash2Drafter::kMaxBatchReqs] = {};
+        int64_t pos0[DFlash2Drafter::kMaxBatchReqs] = {};
+        int counts[DFlash2Drafter::kMaxBatchReqs] = {};
+    } df2_batch_early_{};
+    static bool bco_df2_taps_enabled() noexcept;
+    static int64_t bco_df2_tail_len() noexcept;
+    static bool metal_solo_df2_chain_enabled() noexcept;
+    static bool pack_qsa_par_enabled() noexcept;
+    static bool batch_df2_enabled() noexcept;
+    static bool df2_batch_early_commit_enabled() noexcept;
+    static bool batch_mini_tree_enabled() noexcept;
+    static int batch_mini_tree_m_env() noexcept;
+    static int batch_mini_tree_width_env() noexcept;
+    bool metal_win_batch_df2_active() const;
+    void invalidate_df2_batch_early();
+    void ensure_df2_seqs();
+    void ensure_win_df2_slot_for_pos(int s, int64_t pos0);
+    void flush_df2_seq_pending(int s);
+    void flush_df2_all_pending(bool only_solo, bool only_batch);
+    void upload_df2_ring_slot(int s, int64_t pos0, int64_t n);
+    void record_co_read_df2_tap(int seq, int64_t p0, int m, int tap_slot, const float* src, bool is_hc_mean);
+    void release_co_df2_buf();
+    void free_co_df2_dev_buf();
+    void launch_co_df2_deferred_async();
 #endif
     // Opt-in DMTP speculative drafter (STRATA_POLY_DMTP_DIR, co-loaded with native MTP)
     static constexpr int kDmtpStageRows = 256;
@@ -918,6 +1074,10 @@ private:
     // Shared by the CUDA/HIP and Metal-test-host builds of qwen4.cpp (the
     // definition is unguarded), unlike the screen/MEGA_GRAPH state below.
     bool mat_uses_q8_1(const Dev& d, int n) const noexcept;
+#if defined(STRATA_GPU_METAL)
+    bool a10_can_fuse_list(const Dev* const* ws, int count, int n) const noexcept;
+    bool a10_attn_skips_xq(const Block& B, int n) const noexcept;
+#endif
 
 #if !defined(STRATA_GPU_METAL)
     // W2-A: single shared 2-bit DraftHeadScreen table (shared across MTP, DMTP, and DFlash2 — 0 duplicate VRAM)
@@ -952,6 +1112,7 @@ private:
     bool ro_verify_en_ = true;
     int gdn_ro_count_ = 0;
     int gdn_ro_max_rows_ = 0;
+    bool batch_ro_step_logged_ = false;
     float* gdn_ro_buf_ = nullptr;
     Q4GdnRoLayer* d_gdn_ro_ = nullptr;
     std::vector<Q4GdnRoLayer> h_gdn_ro_;
@@ -962,6 +1123,7 @@ private:
 #endif
     float* ple_ro_in_ = nullptr;
 #if !defined(STRATA_GPU_SYCL)   // SYCL: no tree verify yet
+    void refresh_kv_compact_table();
     bool tree_en_ = false;
     bool tree_force_ = false;
     float tree_temp_ = 1.0f;
@@ -971,9 +1133,16 @@ private:
     PolyTreeSpec* d_tree_ = nullptr;
     PolyTreeSpec* h_tree_pin_ = nullptr;
     Q4KvCompactLayer* d_kv_compact_ = nullptr;
+    std::vector<Q4KvCompactLayer> kv_compact_host_;
     int kv_compact_count_ = 0;
     float* qsa_ro_kraw_ = nullptr;
+    float* qsa_tree_spec_pool_ = nullptr;
+    int qsa_max_idx_block_ = 0;
     int qsa_ro_count_ = 0;
+    int qsa_ro_max_rows_ = 8;
+    PolyTreeSpec* d_batch_trees_ = nullptr;
+    long long* d_kv_at_ = nullptr;
+    std::vector<PolyTreeSpec> batch_tree_hosts_;
 #endif
     bool bells_on_ = false;
     bool all_card_routed_ = false;        ///< opt-in STRATA_QWEN4_BELL=1: GPU doorbell for partial-VRAM spill
@@ -997,6 +1166,8 @@ private:
     int mtp_chain_n_ = 0;
     int64_t mtp_chain_pos_ = -1;
     int mtp_chain_bound_ = -1;
+    int64_t dmtp_slice_rows_ = 0;
+    int64_t df2_slice_rows_ = 0;
 #endif
     bool mtp_chain_rec_ = false;
 

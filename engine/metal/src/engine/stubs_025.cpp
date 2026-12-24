@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#if !defined(__x86_64__)   // an Intel Mac builds the real rows
 namespace strata::metal_engine { void missing(const char* name); }
 
 namespace strata::kernels::cpu {
@@ -31,3 +32,4 @@ void q50_512_down_rows(const uint8_t*, size_t, int, const void* const*, int, flo
 }
 
 }  // namespace strata::kernels::cpu
+#endif

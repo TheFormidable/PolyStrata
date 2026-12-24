@@ -12,7 +12,9 @@
 namespace strata::metal_engine { void missing(const char* name); }
 
 namespace strata::kernels { void copy_rows_from_mapped_after(const uint32_t * p0, uint32_t p1, float * p2, const float * p3, int64_t p4, int64_t p5, const int32_t * p6, const int32_t * p7, void * p8) { strata::metal_engine::missing("strata::kernels::copy_rows_from_mapped_after"); } }
+#if !defined(__x86_64__)   // an Intel Mac builds the real x86 rows
 namespace strata::kernels::cpu { void iq256_gu_rows_exact_one(int p0, const uint8_t * p1, size_t p2, size_t p3, int p4, const void * p5, float * p6, int p7, int p8) { strata::metal_engine::missing("strata::kernels::cpu::iq256_gu_rows_exact_one"); } }
+#endif
 namespace strata::kernels { void fused_gr_persist_init() { /* HIP-only optional initialization; no work on Metal. */ } }
 namespace strata::kernels { bool fused_gr_read_persist(const FusedGrArgs * p0, int p1, void * p2) { return false; /* caller retains its ordinary kernel path */ } }
 namespace strata::kernels { void gdn_step_norm_groups(const GdnGroups & p0, const float * p1, int p2, const float * p3, const float * p4, const float * p5, const float * p6, float p7, float * p8, int p9, int p10, bool p11, void * p12) { strata::metal_engine::missing("strata::kernels::gdn_step_norm_groups"); } }

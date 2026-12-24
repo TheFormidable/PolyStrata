@@ -5,7 +5,14 @@ args=()
 for a in "$@"; do
   case $a in
     --extended-lambda) ;;   # always on in clang
-    -use_fast_math|--use_fast_math) args+=(-Xarch_device -ffast-math -Xarch_device -fno-finite-math-only) ;;   # keep inf / NaN
+    -use_fast_math|--use_fast_math)
+      if [ "${STRATA_CUDA_FAST_MATH:-}" = nvcc ]; then   # as NVIDIA's compiler (xnu-nvg nvg-cuda-clang++): no reordered sums
+        args+=(-Xarch_device -fcuda-flush-denormals-to-zero -Xarch_device -fcuda-approx-transcendentals
+               -mllvm -nvptx-prec-divf32=0 -mllvm -nvptx-prec-sqrtf32=0)
+        for f in expf exp10f log10f powf tanf; do args+=(-Xarch_device "-D__nv_$f=__nv_fast_$f"); done
+        continue
+      fi
+      args+=(-Xarch_device -ffast-math -Xarch_device -fno-finite-math-only) ;;   # keep inf / NaN
     *) args+=("$a") ;;
   esac
 done

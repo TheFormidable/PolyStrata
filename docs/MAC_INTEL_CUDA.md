@@ -139,6 +139,16 @@ the card. Current code: 60 of 248 run (50 pass, 8 skip, 2 fail), no Xid. The pre
 build), `native_dense_parity`, `native_dense_types_parity`, `poly_bell_test`. `poly_dmtp_test` and `poly_fattn_test`
 do not link (`q4_seg_attend_generic`), and `split_convert_parallel_test` is Linux-only source.
 
+Two of the failures, read in the code on 2026-12-24 (**not confirmed on the card**):
+- `gemm_w16_parity`: out of memory. The output head (outside the verdict) sized Y0 and Y1 at 4.07 GB each; the head now
+  stops at 512 tokens with its own stride. The 112 checked combinations are unchanged.
+- `prefill_fused_iq_test_q2n`: its kernels were built with clang's `-ffast-math` (reorders sums), which is not nvcc's
+  `-use_fast_math`. The other candidate is input data: libc++ draws different random numbers than the test's ceilings
+  were set with. The failure message tells them apart ("int8-rounded model is further from FP32" = data, computed on the
+  CPU; "fused path ..." = the kernel).
+
+`tools/macos_cuda_diag.sh` settles both (builds, takes the GPU lock, logs to `engine/build-cuda/diag`).
+
 ```sh
 STRATA_BUILD_TESTS=ON tools/macos_cuda_build.sh all
 cd engine/build-cuda   # ctest: ~/xnu-nvg/vendor-local/cuda-build/cmake-*/CMake.app/Contents/bin/ctest

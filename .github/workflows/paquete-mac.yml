@@ -1,6 +1,7 @@
 name: Paquete Mac Intel (borrador)
 # Sube lo compilado para Mac Intel a una Release en BORRADOR de este fork. Publicarla se hace a mano.
 on:
+  workflow_dispatch:
   push:
     branches: [paquete-mac]
 permissions:

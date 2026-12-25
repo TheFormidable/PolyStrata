@@ -1,20 +1,14 @@
-name: Paquete Mac Intel (borrador)
-# Sube lo compilado para Mac Intel a una Release en BORRADOR de este fork. Publicarla se hace a mano.
+name: Publicar paquete Mac Intel
 on:
-  workflow_dispatch:
   push:
     branches: [paquete-mac]
 permissions:
   contents: write
 jobs:
-  borrador:
+  publicar:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          gh run download 51664217660 -R TheFormidable/xnu-nvg -n motor-strata-poly -D out
-          (cd out && rm -f SHA256SUMS && sha256sum * > /tmp/S && cp /tmp/S SHA256SUMS && cat SHA256SUMS)
-          gh release create mac-intel-0.1 --draft --prerelease -R "$GITHUB_REPOSITORY" --title "PolyStrata para Mac Intel 0.1" --notes-file notas.md out/*
+        run: gh release edit mac-intel-0.1 -R "$GITHUB_REPOSITORY" --notes-file notas.md --draft=false --prerelease

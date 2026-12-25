@@ -19,7 +19,7 @@ URL=$(git -C "$R" remote get-url origin); P=$D/poly-src
 [ -d "$P/.git" ] || git clone --depth 1 -b experimental/macos-intel-cuda "$URL" "$P"
 git -C "$P" pull -q --ff-only
 # The published engine when there is one (ENGINES=none compiles), checked against the release's SHA256SUMS.
-E=${ENGINES:-https://github.com/TheFormidable/xnu-nvg/releases/download/motores-0.1}; N=strata-poly; T=$D/engine
+E=${ENGINES:-https://github.com/TheFormidable/PolyStrata/releases/download/mac-intel-0.1}; N=strata-poly; T=$D/engine
 mkdir -p "$T/run"
 if [ "$E" != none ] && curl -fL --retry 3 -sS -o "$T/SHA256SUMS" "$E/SHA256SUMS" && curl -fL --retry 3 -sS -o "$T/$N.tar.gz" "$E/$N-macos-x86_64.tar.gz"; then
   want=$(awk -v f="$N-macos-x86_64.tar.gz" '{sub(/^\*/,"",$2)} $2==f{print $1}' "$T/SHA256SUMS")
